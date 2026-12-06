@@ -3,17 +3,84 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .clock import VirtualClock
-from .models import Bar, QuoteTick
-from .time_utils import UTC
+from .models import Bar, ENGINE_VERSION, QuoteTick
+from .time_utils import TZ_NY, UTC
 from .virtual_broker import VirtualBrokerConfig, VirtualBrokerGateway
+
+
+class ChronologicalEventPlanner:
+    """Planificador cronológico común de eventos (cierres de velas, sesiones, noticias, rollover y fills diferidos)."""
+
+    def __init__(self, start_utc: float, end_utc: float, base_timestamps: list[float] | None = None) -> None:
+        self.start_utc = float(start_utc)
+        self.end_utc = float(end_utc)
+        self._heap: list[tuple[float, int, str]] = []
+        self._seen: set[tuple[int, str]] = set()
+        self._seq = 0
+        if base_timestamps:
+            for ts in base_timestamps:
+                self.push(float(ts), "BAR_CLOSE")
+
+    def push(self, ts_utc: float, kind: str = "DYNAMIC") -> None:
+        t = float(ts_utc)
+        if t > self.end_utc + 1e-9:
+            return
+        key = (int(round(t * 1000)), kind)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self._seq += 1
+        heapq.heappush(self._heap, (t, self._seq, kind))
+
+    def schedule_session_and_rollover_boundaries(self, warmup_start_utc: int, end_utc: int) -> None:
+        """Registra transiciones de rollover 17:00 NY y apertura/cierre ORB NY en el planificador."""
+        cur_d = datetime.fromtimestamp(warmup_start_utc, tz=UTC).astimezone(TZ_NY).date() - timedelta(days=1)
+        end_d = datetime.fromtimestamp(end_utc, tz=UTC).astimezone(TZ_NY).date() + timedelta(days=1)
+        while cur_d <= end_d:
+            if cur_d.weekday() < 5:
+                for hh, mm, kind in ((9, 30, "ORB_START"), (9, 45, "ORB_END"), (11, 0, "ORB_CUTOFF"), (17, 0, "NY_ROLLOVER")):
+                    dt_u = datetime(cur_d.year, cur_d.month, cur_d.day, hh, mm, tzinfo=TZ_NY).astimezone(UTC).timestamp()
+                    if warmup_start_utc <= dt_u <= end_utc:
+                        self.push(dt_u, kind)
+            cur_d += timedelta(days=1)
+
+    def schedule_news_boundaries(self, cal_events: list[dict[str, Any]], start_utc: int, end_utc: int) -> None:
+        for ev in cal_events:
+            if str(ev.get("currency", "")).upper() != "USD":
+                continue
+            for col, kind in (("block_start_utc", "NEWS_BLOCK_START"), ("block_end_utc", "NEWS_BLOCK_END")):
+                val = ev.get(col)
+                if val is not None and start_utc <= int(val) <= end_utc:
+                    self.push(float(val), kind)
+
+    def has_next(self) -> bool:
+        return bool(self._heap)
+
+    def pop_next_timestamp(self) -> tuple[float, list[str]]:
+        """Retorna el siguiente timestamp único y todos los tipos de evento coincidentes en ese instante (ms)."""
+        if not self._heap:
+            raise IndexError("Planificador vacío")
+        first_t, _, first_kind = heapq.heappop(self._heap)
+        first_ms = int(round(first_t * 1000))
+        kinds = [first_kind]
+        while self._heap and int(round(self._heap[0][0] * 1000)) == first_ms:
+            _, _, k = heapq.heappop(self._heap)
+            if k not in kinds:
+                kinds.append(k)
+        return first_t, kinds
+
+    @property
+    def remaining_approx(self) -> int:
+        return len(self._heap)
 
 
 STRATEGIC_MODULES = [
@@ -39,7 +106,7 @@ def compute_code_manifest(root_dir: str | Path) -> dict[str, Any]:
         git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(root), text=True).strip()
     except Exception:
         pass
-    return {"git_commit": git_commit, "module_hashes": hashes}
+    return {"engine_version": ENGINE_VERSION, "git_commit": git_commit, "module_hashes": hashes}
 
 
 class ParityRecorder:

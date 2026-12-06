@@ -84,10 +84,9 @@ def test_engine_e2e_monitor_only_then_demo_orders_and_restart_reconciliation(tem
     _seed_calendar_ok(eng, gw.now_utc)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Agregar barrido + reclaim + MSS en XAUUSD
-    b_sweep = make_bar("XAUUSD", "M5", t_now - 3 * 300, 3700.5, 3701.0, 3698.5, 3700.8)  # sweep PDL 3700.0 + reclaim
-    b_mss = make_bar("XAUUSD", "M5", t_now - 2 * 300, 3700.8, 3705.8, 3700.5, 3705.2)    # MSS > 3704.8
-    m5_bars.extend([b_sweep, b_mss])
+    # Agregar barrido + reclaim M5 en XAUUSD
+    b_sweep = make_bar("XAUUSD", "M5", t_now - 3 * 300, 3700.5, 3701.2, 3698.5, 3700.8)  # sweep PDL 3700.0 + reclaim
+    m5_bars.append(b_sweep)
 
     gw.now_utc = b_sweep.close_time
     for k in range(5):
@@ -96,18 +95,24 @@ def test_engine_e2e_monitor_only_then_demo_orders_and_restart_reconciliation(tem
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    gw.now_utc = b_mss.close_time
-    for k in range(5):
-        m1_bars.append(make_bar("XAUUSD", "M1", b_mss.open_time + k * 60, 3701.0, 3705.5, 3700.8, 3705.0))
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.1, 3705.2)
+    # Velas M1 después del reclaim formando pivote HIGH 2+2 (3702.5) y rompiendo al cierre 6 en MONITOR_ONLY -> 0 órdenes
+    for k, px in enumerate([
+        (3700.8, 3701.4, 3700.6, 3701.2),
+        (3701.2, 3701.9, 3701.0, 3701.7),
+        (3701.7, 3702.5, 3701.5, 3702.0),
+        (3702.0, 3702.2, 3701.2, 3701.4),
+        (3701.4, 3701.9, 3701.1, 3701.7),
+    ]):
+        m1_bars.append(make_bar("XAUUSD", "M1", b_sweep.close_time + k * 60, *px))
+    gw.now_utc = b_sweep.close_time + 5 * 60
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.6, 3701.7)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Agregar gatillo M1 en retroceso -> dispara señal en MONITOR_ONLY -> 0 órdenes enviadas a MT5
-    m1_trig = make_bar("XAUUSD", "M1", b_mss.close_time, 3704.9, 3705.4, 3704.75, 3705.3)
+    m1_trig = make_bar("XAUUSD", "M1", b_sweep.close_time + 5 * 60, 3701.7, 3703.4, 3701.6, 3703.2)
     m1_bars.append(m1_trig)
     gw.now_utc = m1_trig.close_time
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.2, 3705.3)
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3703.1, 3703.2)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
@@ -216,12 +221,14 @@ def test_engine_e2e_three_positions_live_demo_orders(temp_env):
         m5_xau.append(make_bar("XAUUSD", "M5", t_now - (9 - i) * 300, *p))
     m1_xau = [make_bar("XAUUSD", "M1", (t_now - 3 * 300) - (40 - i) * 60, 3701.0, 3702.0, 3700.5, 3701.2) for i in range(40)]
 
-    # NAS100: OR completo 09:30-09:45 (27050..27100), PDH=27250
+    # NAS100: OR completo 09:30-09:45 (27050..27100), PDH=27250 intacto (sin ser tocado en sesiones de hoy)
     or_start = int(datetime(2026, 12, 4, 9, 30, tzinfo=TZ_NY).astimezone(UTC).timestamp())
+    prev_day_end = int(datetime(2026, 12, 3, 17, 0, tzinfo=TZ_NY).astimezone(UTC).timestamp())
     m5_nas = []
     t = prev_day
     while t < or_start:
-        m5_nas.append(make_bar("NAS100", "M5", t, 27080.0, 27250.0, 26900.0, 27075.0))
+        hi_v = 27250.0 if t < prev_day_end else 27180.0
+        m5_nas.append(make_bar("NAS100", "M5", t, 27080.0, hi_v, 26900.0, 27075.0))
         t += 300
     m5_nas.extend([
         make_bar("NAS100", "M5", or_start, 27075.0, 27100.0, 27050.0, 27080.0),
@@ -266,25 +273,30 @@ def test_engine_e2e_three_positions_live_demo_orders(temp_env):
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27109.5, 27110.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Vela M5 09:50-09:55: XAU hace MSS > 3704.8
-    b_x_mss = make_bar("XAUUSD", "M5", b_x_sw.close_time, 3700.8, 3705.8, 3700.5, 3705.2)
-    m5_xau.append(b_x_mss)
+    # Vela M5 09:50-09:55: XAU desarrolla pivote M1 (2+2 en 3702.5) tras reclaim y NAS inicia pullback al rango
+    m5_xau.append(make_bar("XAUUSD", "M5", b_x_sw.close_time, 3700.8, 3702.6, 3700.5, 3701.7))
     m5_nas.append(make_bar("NAS100", "M5", b_x_sw.close_time, 27108.0, 27111.0, 27104.0, 27106.0))
-    for k in range(5):
-        m1_xau.append(make_bar("XAUUSD", "M1", b_x_mss.open_time + k * 60, 3701.0, 3705.5, 3700.8, 3705.0))
-        m1_nas.append(make_bar("NAS100", "M1", b_x_mss.open_time + k * 60, 27108.0, 27111.0, 27104.0, 27106.0))
-    gw.now_utc = b_x_mss.close_time
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.1, 3705.2)
+    for k, px in enumerate([
+        (3700.8, 3701.4, 3700.6, 3701.2),
+        (3701.2, 3701.9, 3701.0, 3701.7),
+        (3701.7, 3702.5, 3701.5, 3702.0),
+        (3702.0, 3702.2, 3701.2, 3701.4),
+        (3701.4, 3701.9, 3701.1, 3701.7),
+    ]):
+        m1_xau.append(make_bar("XAUUSD", "M1", b_x_sw.close_time + k * 60, *px))
+        m1_nas.append(make_bar("NAS100", "M1", b_x_sw.close_time + k * 60, 27108.0, 27111.0, 27104.0, 27106.0))
+    gw.now_utc = b_x_sw.close_time + 300
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.6, 3701.7)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27104.5, 27105.0)
     eng.run_once(now_utc=gw.now_utc)
 
     # Gatillo M1 en XAU (dispara V1 y V2) y en NAS (dispara V3) -> 3 posiciones simultáneas abiertas!
-    m1_x_trig = make_bar("XAUUSD", "M1", b_x_mss.close_time, 3704.9, 3705.4, 3704.75, 3705.3)
-    m1_n_trig = make_bar("NAS100", "M1", b_x_mss.close_time, 27100.5, 27104.0, 27098.0, 27103.5)
+    m1_x_trig = make_bar("XAUUSD", "M1", b_x_sw.close_time + 300, 3701.7, 3703.4, 3701.6, 3703.2)
+    m1_n_trig = make_bar("NAS100", "M1", b_x_sw.close_time + 300, 27100.5, 27104.0, 27098.0, 27103.5)
     m1_xau.append(m1_x_trig)
     m1_nas.append(m1_n_trig)
     gw.now_utc = m1_x_trig.close_time
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.2, 3705.3)
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3703.1, 3703.2)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27103.4, 27103.5)
     res = eng.run_once(now_utc=gw.now_utc)
 

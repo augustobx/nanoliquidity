@@ -24,6 +24,7 @@ from .backtest import (
     BacktestRunConfig,
     BacktestRunner,
     BacktestStore,
+    _resolve_run_files,
     export_backtest_data,
     get_backtest_trade_chart,
     load_backtest_report,
@@ -36,7 +37,7 @@ from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS
 from .exports import ExportService
 from .history_downloader import HistoricalDownloader, HistoryWarehouse
 from .liquidity import compute_sessions_and_liquidity, detect_pivots
-from .models import CloseReason, ModalityId
+from .models import CloseReason, ENGINE_VERSION, ModalityId
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
 from .parity import compute_code_manifest
 from .risk import RiskBudgetManager
@@ -300,6 +301,7 @@ def create_app(
             p["open_time_arg"] = datetime.fromtimestamp(int(p["open_time_utc"]), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART")
 
         return {
+            "engine_version": ENGINE_VERSION,
             "server_time_utc": datetime.now(tz=UTC).isoformat(),
             "server_time_arg": datetime.now(tz=TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART"),
             "engine": {
@@ -621,7 +623,14 @@ def create_app(
                 for lv in comp_lvls[-40:]
             ]
             if symbol == "NAS100" and not ors:
-                orb_ro = NasdaqORBEngine(c)._compute_or_state(m5_bars_raw, ref_ts, set())
+                from .models import Bar as _BarOrb
+
+                or_m1_df = warehouse.load_bars_df("NAS100", "M1").tail(1500)
+                or_m1_bars = [
+                    _BarOrb("NAS100", "M1", int(r.open_time), int(r.close_time), float(r.open), float(r.high), float(r.low), float(r.close), int(getattr(r, "tick_volume", 0)), int(getattr(r, "spread", 0)))
+                    for r in or_m1_df.itertuples(index=False)
+                ] if len(or_m1_df) > 0 else m5_bars_raw
+                orb_ro = NasdaqORBEngine(c).evaluate_opening_range(or_m1_bars, ref_ts, [])
                 ors = [
                     {
                         "or_id": orb_ro.or_id,
@@ -737,6 +746,45 @@ def create_app(
             return accounting.get_comparisons_report(preset, from_date, to_date)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/funnel")
+    def api_live_funnel(
+        symbol: str = Query(""),
+        modality: str = Query(""),
+        direction: str = Query(""),
+        session: str = Query(""),
+        liquidity_type: str = Query(""),
+        rejection_code: str = Query(""),
+        from_date: str = Query("", alias="from"),
+        to_date: str = Query("", alias="to"),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return AccountingService.compute_funnel_report(
+            db,
+            engine_version=ENGINE_VERSION,
+            filters={
+                "symbol": symbol,
+                "modality": modality,
+                "direction": direction,
+                "session": session,
+                "liquidity_type": liquidity_type,
+                "rejection_code": rejection_code,
+                "from_date": from_date,
+                "to_date": to_date,
+            },
+        )
+
+    @app.get("/api/excursions")
+    def api_live_excursions(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        closed = db.query_all("SELECT * FROM positions WHERE status='CLOSED' ORDER BY close_time_utc DESC")
+        return AccountingService.compute_excursion_audit(closed)
+
+    @app.get("/api/setups/{setup_id}")
+    def api_live_setup_detail(setup_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        detail = AccountingService.get_setup_detail(db, setup_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Setup no encontrado")
+        return detail
 
     @app.get("/api/config")
     def api_get_config(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
@@ -1061,6 +1109,62 @@ def create_app(
             return load_backtest_report(bt_store, run_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/funnel")
+    def api_backtest_funnel(
+        run_id: str,
+        symbol: str = Query(""),
+        modality: str = Query(""),
+        direction: str = Query(""),
+        session: str = Query(""),
+        liquidity_type: str = Query(""),
+        rejection_code: str = Query(""),
+        from_date: str = Query("", alias="from"),
+        to_date: str = Query("", alias="to"),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        row = bt_store.get_run(run_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        _, dp = _resolve_run_files(bt_store, row)
+        if not dp.exists():
+            raise HTTPException(status_code=404, detail="Base SQLite del backtest no encontrada")
+        run_db = Database(dp, read_only=True)
+        ver = str(row.get("engine_version") or "1.0.0")
+        return AccountingService.compute_funnel_report(
+            run_db,
+            engine_version=ver,
+            filters={
+                "symbol": symbol,
+                "modality": modality,
+                "direction": direction,
+                "session": session,
+                "liquidity_type": liquidity_type,
+                "rejection_code": rejection_code,
+                "from_date": from_date,
+                "to_date": to_date,
+            },
+        )
+
+    @app.get("/api/backtest/runs/{run_id}/excursions")
+    def api_backtest_excursions(run_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        try:
+            rep = load_backtest_report(bt_store, run_id)
+            return rep.get("excursion_audit") or AccountingService.compute_excursion_audit(rep.get("trades") or [])
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/setups/{setup_id}")
+    def api_backtest_setup_detail(run_id: str, setup_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        row = bt_store.get_run(run_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        _, dp = _resolve_run_files(bt_store, row)
+        run_db = Database(dp, read_only=True)
+        detail = AccountingService.get_setup_detail(run_db, setup_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Setup no encontrado")
+        return detail
 
     @app.get("/api/backtest/runs/{run_id}/chart/{position_id}")
     def api_backtest_trade_chart(

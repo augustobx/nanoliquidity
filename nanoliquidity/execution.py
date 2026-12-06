@@ -219,11 +219,11 @@ class ExecutionManager:
         magic = self._magic_for_modality(modality)
         attempt_id = f"ATT-{modality[:4]}-{uuid.uuid4().hex[:10]}"
 
-        # Verificar que no haya intento ya confirmado/enviado para el mismo setup y modalidad
+        # Limitar la detección de duplicados excluyendo FAILED/REJECTED
         dup = self.db.query_one(
             """
             SELECT attempt_id, state FROM execution_attempts
-            WHERE setup_id = ? AND modality = ? AND state IN ('SUBMITTED', 'FILLED', 'UNCERTAIN')
+            WHERE setup_id = ? AND modality = ? AND state IN ('SUBMITTED', 'PENDING_FILL', 'FILLED', 'UNCERTAIN')
             """,
             (setup_id, modality),
         )
@@ -248,6 +248,8 @@ class ExecutionManager:
             math.ceil(int(self.cfg["execution"]["slippage_buffer_ticks"][plan.symbol]) * spec.trade_tick_size / spec.point),
         )
         filling = self.gw.resolve_filling_mode(spec)
+        req_signal_msc = int(context_snapshot.get("signal_time_msc") or (int(now_utc) * 1000))
+        req_time_msc = int(round(self.clock.now_utc() * 1000))
         req: dict[str, Any] = {
             "action": 1,  # TRADE_ACTION_DEAL
             "symbol": spec.broker_symbol,
@@ -261,6 +263,23 @@ class ExecutionManager:
             "comment": f"NL:{modality[:12]}",
             "type_time": 0,  # ORDER_TIME_GTC
             "type_filling": filling,
+            "signal_time_msc": req_signal_msc,
+            "risk_usd": plan.reserved_risk_usd,
+        }
+        deferred_meta = {
+            "request": req,
+            "pending_context": {
+                "reservation_id": reservation_id,
+                "session_name": session_name,
+                "entry_reason": entry_reason,
+                "context_snapshot": context_snapshot,
+                "tp_limit_price": plan.target_level.price if plan.target_level else getattr(plan, "tp_limit_price", None),
+                "target_level_type": plan.target_level.level_type if plan.target_level else "",
+                "swap_usd": plan.swap_usd,
+                "commission_usd": plan.commission_usd,
+                "sl_before_margin": getattr(plan, "sl_before_margin", None),
+                "sl_audit": getattr(plan, "sl_audit", {}),
+            },
         }
 
         # Validación previa con order_check de MT5
@@ -268,13 +287,13 @@ class ExecutionManager:
         if chk is None or int(getattr(chk, "retcode", -1)) != 0:
             rc = getattr(chk, "retcode", None)
             msg = f"ORDER_CHECK falló: retcode={rc} ({RETCODE_DESCRIPTIONS.get(int(rc), '') if rc is not None else self.gw.last_error()})"
-            self._save_attempt(attempt_id, setup_id, modality, magic, plan, "REJECTED_CHECK", rc, None, None, None, None, None, msg, req, {})
+            self._save_attempt(attempt_id, setup_id, modality, magic, plan, "REJECTED_CHECK", rc, None, None, None, None, None, msg, deferred_meta, {}, signal_time_msc=req_signal_msc, request_time_msc=req_time_msc)
             self.budget_mgr.release_reservation(reservation_id, "RELEASED")
             self.db.log_audit("WARN", "EXECUTION", msg, modality=modality, symbol=plan.symbol)
             return False, msg, None
 
         # Persistir intento ANTES de enviar para prevenir duplicados si ocurre caída o resultado incierto
-        self._save_attempt(attempt_id, setup_id, modality, magic, plan, "SUBMITTED", None, None, None, None, None, None, "Enviando orden a MT5", req, {})
+        self._save_attempt(attempt_id, setup_id, modality, magic, plan, "SUBMITTED", None, None, None, None, None, None, "Enviando orden a MT5", deferred_meta, {}, signal_time_msc=req_signal_msc, request_time_msc=req_time_msc)
 
         res = self.gw.order_send(req)
         if res is None:
@@ -291,6 +310,8 @@ class ExecutionManager:
         deal_tk = int(getattr(res, "deal", 0) or 0)
         fill_vol = float(getattr(res, "volume", 0.0) or 0.0)
         fill_price = float(getattr(res, "price", 0.0) or 0.0)
+        arr_msc = getattr(res, "broker_arrival_time_msc", None)
+        fill_msc = getattr(res, "fill_time_msc", None)
         resp_dict = {
             "retcode": retcode,
             "order": order_tk,
@@ -298,7 +319,26 @@ class ExecutionManager:
             "volume": fill_vol,
             "price": fill_price,
             "comment": str(getattr(res, "comment", "")),
+            "broker_arrival_time_msc": arr_msc,
+            "fill_time_msc": fill_msc,
         }
+
+        if retcode == 10008 and bool(getattr(res, "pending", False)):
+            self._update_attempt(
+                attempt_id,
+                "PENDING_FILL",
+                retcode,
+                order_tk,
+                0,
+                None,
+                None,
+                plan.volume,
+                "Orden diferida en cola por latencia de ejecución",
+                resp_dict,
+                broker_arrival_time_msc=int(arr_msc) if arr_msc is not None else None,
+            )
+            self.db.log_audit("INFO", "ORDER_QUEUED", f"Orden {order_tk} en tránsito (llegada ms={arr_msc})", modality=modality, symbol=plan.symbol, detail=resp_dict)
+            return True, f"Orden {order_tk} en tránsito hacia el broker", None
 
         if retcode not in (10009, 10010):  # DONE / DONE_PARTIAL
             desc = RETCODE_DESCRIPTIONS.get(retcode, f"Retcode {retcode}")
@@ -334,7 +374,20 @@ class ExecutionManager:
             return False, err_msg, None
 
         pos_id = int(pos_obj.identifier)
-        self._update_attempt(attempt_id, "FILLED", retcode, order_tk, deal_tk, pos_id, float(pos_obj.price_open), float(pos_obj.volume), "Ejecución confirmada", resp_dict)
+        self._update_attempt(
+            attempt_id,
+            "FILLED",
+            retcode,
+            order_tk,
+            deal_tk,
+            pos_id,
+            float(pos_obj.price_open),
+            float(pos_obj.volume),
+            "Ejecución confirmada",
+            resp_dict,
+            broker_arrival_time_msc=int(arr_msc) if arr_msc is not None else None,
+            fill_time_msc=int(fill_msc) if fill_msc is not None else None,
+        )
 
         # Validar protección (SL/TP) y revalidar riesgo y RR neto post-fill
         ok_prot, prot_msg = self._verify_and_remediate_post_fill(
@@ -488,12 +541,13 @@ class ExecutionManager:
             self.close_position_verified(pos_id, CloseReason.CORRECTIVE_EXECUTION_ERROR, now_utc)
             return False, "Cierre correctivo: imposible recalcular riesgo post-fill"
 
-        actual_risk_usd = round(-loss_fill + comm_total, 4)
-        actual_net_tp_usd = round(gain_fill - comm_total, 4)
+        actual_risk_usd = round(-loss_fill + comm_total + float(getattr(plan, "swap_usd", 0.0) or 0.0), 4)
+        actual_net_tp_usd = round(gain_fill - comm_total - float(getattr(plan, "swap_usd", 0.0) or 0.0), 4)
         fill_rr = round(actual_net_tp_usd / actual_risk_usd, 4) if actual_risk_usd > 0 else 0.0
 
         max_risk = float(self.cfg["risk"]["max_risk_per_trade_usd"])
         min_rr = float(self.cfg["risk"]["min_net_rr"])
+        post_fill_adjusted = False
 
         if actual_risk_usd > max_risk + 1e-6:
             self.db.log_audit(
@@ -503,9 +557,47 @@ class ExecutionManager:
                 modality=modality,
                 symbol=plan.symbol,
             )
-            self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id)
+            self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id, post_fill_adjusted=post_fill_adjusted)
             self.close_position_verified(pos_id, CloseReason.CORRECTIVE_RISK_EXCEEDED, now_utc)
             return False, f"Cierre correctivo: riesgo post-fill USD {actual_risk_usd:.2f} supera USD {max_risk:.2f}"
+
+        if fill_rr + 1e-6 < min_rr:
+            # Permitir recalcular TP al nuevo nivel 4R SOLO dentro del mismo espacio de liquidez ya validado (sin mover SL)
+            adj_tp = self._recompute_tp_for_4r_within_target(
+                spec=spec,
+                plan=plan,
+                actual_entry=actual_entry,
+                actual_vol=actual_vol,
+                actual_risk_usd=actual_risk_usd,
+                comm_total=comm_total,
+                swap_usd=float(getattr(plan, "swap_usd", 0.0) or 0.0),
+                min_rr=min_rr,
+            )
+            if adj_tp is not None:
+                mod_tp_req = {
+                    "action": 6,
+                    "position": int(pos_obj.ticket),
+                    "symbol": spec.broker_symbol,
+                    "sl": actual_sl,
+                    "tp": adj_tp,
+                    "magic": magic,
+                }
+                r_tp = self.gw.order_send(mod_tp_req)
+                refreshed2 = self._wait_and_find_position(magic, spec.broker_symbol, int(pos_obj.ticket), 0)
+                if r_tp is not None and int(getattr(r_tp, "retcode", -1)) in (10009, 10010) and refreshed2 is not None:
+                    pos_obj = refreshed2
+                    actual_tp = float(pos_obj.tp)
+                    gain_fill2 = self.gw.calc_profit(order_type, spec.broker_symbol, actual_vol, actual_entry, actual_tp) or 0.0
+                    actual_net_tp2 = round(gain_fill2 - comm_total - float(getattr(plan, "swap_usd", 0.0) or 0.0), 4)
+                    fill_rr = round(actual_net_tp2 / actual_risk_usd, 4) if actual_risk_usd > 0 else 0.0
+                    post_fill_adjusted = True
+                    self.db.log_audit(
+                        "INFO",
+                        "POST_FILL_TP_ADJUSTED",
+                        f"Posición {pos_id} ajustó TP post-fill a {actual_tp} dentro de liquidez validada para preservar {min_rr:.2f}R neto (RR={fill_rr:.2f}R)",
+                        modality=modality,
+                        symbol=plan.symbol,
+                    )
 
         if fill_rr + 1e-6 < min_rr:
             self.db.log_audit(
@@ -515,20 +607,66 @@ class ExecutionManager:
                 modality=modality,
                 symbol=plan.symbol,
             )
-            self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id)
+            self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id, post_fill_adjusted=post_fill_adjusted)
             self.close_position_verified(pos_id, CloseReason.CORRECTIVE_RR_BREACH, now_utc)
             return False, f"Cierre correctivo: RR post-fill ({fill_rr:.2f}R) inferior a {min_rr:.2f}R"
 
-        self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id)
+        self._record_open_position(pos_obj, modality, plan, actual_entry, actual_vol, fill_rr, actual_risk_usd, session_name, entry_reason, setup_id, context_snapshot, reservation_id, post_fill_adjusted=post_fill_adjusted)
         self.db.log_audit(
             "INFO",
             "POSITION_OPENED",
             f"Posición {pos_id} confirmada: {modality} {plan.symbol} {plan.direction.value} vol={actual_vol} @ {actual_entry} | SL={actual_sl} TP={actual_tp} | Riesgo=USD {actual_risk_usd:.2f} | RR={fill_rr:.2f}R",
             modality=modality,
             symbol=plan.symbol,
-            detail={"position_id": pos_id, "fill_rr": fill_rr, "risk_usd": actual_risk_usd},
+            detail={"position_id": pos_id, "fill_rr": fill_rr, "risk_usd": actual_risk_usd, "post_fill_adjusted": post_fill_adjusted},
         )
         return True, f"Posición {pos_id} abierta y validada (RR={fill_rr:.2f}R)"
+
+    def _recompute_tp_for_4r_within_target(
+        self,
+        *,
+        spec: SymbolSpec,
+        plan: TradePlan,
+        actual_entry: float,
+        actual_vol: float,
+        actual_risk_usd: float,
+        comm_total: float,
+        swap_usd: float,
+        min_rr: float,
+    ) -> float | None:
+        is_buy = plan.direction == Side.BUY
+        order_type = 0 if is_buy else 1
+        tick = spec.trade_tick_size
+        if tick <= 0 or actual_vol <= 0:
+            return None
+        tv_p = spec.trade_tick_value_profit if spec.trade_tick_value_profit > 0 else spec.trade_tick_value
+        if tv_p <= 0:
+            return None
+
+        needed_gross = (min_rr * actual_risk_usd) + comm_total + swap_usd
+        needed_ticks = math.ceil(needed_gross / (tv_p * actual_vol))
+        raw_tp = actual_entry + (needed_ticks * tick if is_buy else -needed_ticks * tick)
+        cand_tp = round(raw_tp, spec.digits)
+        # Validar exactamente con calc_profit del broker y ajustar un tick si hace falta
+        for _ in range(5):
+            g = self.gw.calc_profit(order_type, spec.broker_symbol, actual_vol, actual_entry, cand_tp)
+            if g is not None and (g - comm_total - swap_usd) + 1e-6 >= min_rr * actual_risk_usd:
+                break
+            cand_tp = round(cand_tp + (tick if is_buy else -tick), spec.digits)
+
+        target_limit = getattr(plan, "tp_limit_price", None) or (plan.target_level.price if plan.target_level else None)
+        if target_limit is None:
+            return None
+        tp_margin = int(self.cfg["execution"]["tp_margin_ticks"]) * tick
+        if is_buy and cand_tp > (float(target_limit) - tp_margin) + 1e-12:
+            return None
+        if (not is_buy) and cand_tp < (float(target_limit) + tp_margin) - 1e-12:
+            return None
+
+        min_stop = max(spec.trade_stops_level, spec.trade_freeze_level) * spec.point
+        if abs(cand_tp - actual_entry) <= min_stop + 1e-12:
+            return None
+        return cand_tp
 
     def _record_open_position(
         self,
@@ -544,11 +682,18 @@ class ExecutionManager:
         setup_id: str,
         context_snapshot: dict[str, Any],
         reservation_id: str,
+        post_fill_adjusted: bool = False,
     ) -> None:
-        from .config import utc_iso_now
-
         pos_id = int(pos_obj.identifier)
-        open_utc = mt5_server_ts_to_utc(int(pos_obj.time))
+        open_ms = int(getattr(pos_obj, "open_time_msc", mt5_server_ts_to_utc(int(pos_obj.time)) * 1000))
+        open_utc = int(open_ms // 1000)
+        sig_ms = getattr(pos_obj, "signal_time_msc", context_snapshot.get("signal_time_msc"))
+        req_ms = getattr(pos_obj, "request_time_msc", None)
+        arr_ms = getattr(pos_obj, "broker_arrival_time_msc", None)
+        fill_ms = getattr(pos_obj, "fill_time_msc", open_ms)
+        active_ms = getattr(pos_obj, "sl_tp_active_from_msc", fill_ms)
+        sl_audit = getattr(plan, "sl_audit", None) or context_snapshot.get("sl_audit") or {}
+
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
@@ -556,8 +701,10 @@ class ExecutionManager:
                     position_id, ticket, modality, magic, symbol, direction, volume,
                     open_time_utc, requested_entry, entry_price, sl_initial, tp_initial,
                     sl_current, tp_current, expected_rr, fill_rr, risk_usd,
-                    status, session_name, entry_reason, setup_id, context_snapshot_json, updated_utc
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)
+                    status, session_name, entry_reason, setup_id, context_snapshot_json, updated_utc,
+                    signal_time_msc, request_time_msc, broker_arrival_time_msc, fill_time_msc,
+                    sl_tp_active_from_msc, sl_audit_json, post_fill_adjusted, engine_version
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1.1.0')
                 """,
                 (
                     pos_id,
@@ -582,6 +729,13 @@ class ExecutionManager:
                     setup_id,
                     json.dumps(context_snapshot, ensure_ascii=False, default=str),
                     self.clock.iso_now(),
+                    sig_ms,
+                    req_ms,
+                    arr_ms,
+                    fill_ms,
+                    active_ms,
+                    json.dumps(sl_audit, ensure_ascii=False, default=str),
+                    1 if post_fill_adjusted else 0,
                 ),
             )
             conn.execute(
@@ -675,14 +829,14 @@ class ExecutionManager:
         return results
 
     def reconcile_with_mt5(self, now_utc: int) -> None:
-        """Reconcilia posiciones abiertas, cerradas y deals exclusivamente de NanoLiquidity."""
-        from .config import utc_iso_now
-
+        """Reconcilia órdenes en tránsito, posiciones abiertas, cerradas, deals y excursiones reales."""
         mt5_positions = self.gw.positions_get()
         if mt5_positions is None:
             return
 
         nl_open = {int(p.identifier): p for p in mt5_positions if int(p.magic) in NANOLIQUIDITY_MAGICS}
+        self._reconcile_pending_attempts(nl_open, now_utc)
+
         db_open = self.db.query_all("SELECT * FROM positions WHERE status='OPEN'")
         db_open_ids = {int(r["position_id"]) for r in db_open}
 
@@ -691,7 +845,8 @@ class ExecutionManager:
             modality = NANOLIQUIDITY_MAGICS[int(p.magic)]
             if pid not in db_open_ids:
                 direction = Side.BUY.value if int(p.type) == 0 else Side.SELL.value
-                open_utc = mt5_server_ts_to_utc(int(p.time))
+                open_ms = int(getattr(p, "open_time_msc", mt5_server_ts_to_utc(int(p.time)) * 1000))
+                open_utc = int(open_ms // 1000)
                 spec = self.gw.ensure_symbol(str(p.symbol))
                 est_risk = float(self.cfg["risk"]["max_risk_per_trade_usd"])
                 if spec and float(p.sl or 0.0) > 0:
@@ -706,8 +861,9 @@ class ExecutionManager:
                             position_id, ticket, modality, magic, symbol, direction, volume,
                             open_time_utc, requested_entry, entry_price, sl_initial, tp_initial,
                             sl_current, tp_current, expected_rr, fill_rr, risk_usd,
-                            status, session_name, entry_reason, setup_id, updated_utc
-                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 4.0, 4.0, ?, 'OPEN', 'RECUPERADA', 'Posición recuperada de MT5 tras reinicio', '', ?)
+                            status, session_name, entry_reason, setup_id, updated_utc,
+                            fill_time_msc, sl_tp_active_from_msc, engine_version
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 4.0, 4.0, ?, 'OPEN', 'RECUPERADA', 'Posición recuperada de MT5 tras reinicio', '', ?, ?, ?, '1.1.0')
                         """,
                         (
                             pid,
@@ -725,12 +881,13 @@ class ExecutionManager:
                             float(p.sl or 0.0),
                             float(p.tp or 0.0),
                             est_risk,
-                            utc_iso_now(),
+                            self.clock.iso_now(),
+                            open_ms,
+                            getattr(p, "sl_tp_active_from_msc", open_ms),
                         ),
                     )
                 self.db.log_audit("INFO", "RECONCILIATION", f"Posición {pid} recuperada en SQLite desde MT5", modality=modality, symbol=str(p.symbol))
             else:
-                # Actualizar P&L flotante y SL/TP actuales
                 with self.db.transaction(immediate=True) as conn:
                     conn.execute(
                         """
@@ -743,12 +900,13 @@ class ExecutionManager:
                             float(p.profit or 0.0),
                             float(p.swap or 0.0),
                             round(float(p.profit or 0.0) + float(p.swap or 0.0), 4),
-                            utc_iso_now(),
+                            self.clock.iso_now(),
                             pid,
                         ),
                     )
 
-        # 2) Verificar posiciones que estaban OPEN en DB pero ya no están en MT5 -> confirmar cierre en deals
+        # 2) Verificar posiciones que estaban OPEN en DB pero ya no están en MT5 -> confirmar cierre y sincronizar excursiones
+        db_open = self.db.query_all("SELECT * FROM positions WHERE status='OPEN'")
         closed_candidates = [r for r in db_open if int(r["position_id"]) not in nl_open]
         if closed_candidates:
             start_dt = datetime.fromtimestamp(min(int(r["open_time_utc"]) for r in closed_candidates) - 3600, tz=UTC)
@@ -775,11 +933,21 @@ class ExecutionManager:
                 swap = sum(float(d.swap) for d in pos_deals)
                 fee = sum(float(getattr(d, "fee", 0.0) or 0.0) for d in pos_deals)
                 net = round(gross + comm + swap + fee, 4)
-                last_out = max(outs, key=lambda d: int(d.time))
+                last_out = max(outs, key=lambda d: int(getattr(d, "time_msc", int(d.time) * 1000)))
                 close_utc = mt5_server_ts_to_utc(int(last_out.time))
+                close_ms = int(getattr(last_out, "time_msc", close_utc * 1000))
+                open_ms = int(row.get("fill_time_msc") or (int(row["open_time_utc"]) * 1000))
+                dur_ms = max(0, close_ms - open_ms)
                 duration = max(0, close_utc - int(row["open_time_utc"]))
+                dur_exact_sec = round(dur_ms / 1000.0, 3)
 
                 close_reason = self._infer_close_reason(pid, last_out)
+                time_to_tp = dur_exact_sec if close_reason == CloseReason.TP.value else None
+                time_to_sl = dur_exact_sec if close_reason == CloseReason.SL.value else None
+                closed_under_60s = 1 if dur_ms < 60_000 else 0
+
+                exc = self._reconstruct_closed_excursion(row, open_ms, close_ms, float(row.get("risk_usd") or 25.0), comm, swap)
+
                 with self.db.transaction(immediate=True) as conn:
                     for d in pos_deals:
                         d_time = mt5_server_ts_to_utc(int(d.time))
@@ -817,13 +985,19 @@ class ExecutionManager:
                     conn.execute(
                         """
                         UPDATE positions SET
-                            status='CLOSED', close_time_utc=?, exit_price=?,
+                            status='CLOSED', close_time_utc=?, close_time_msc=?, exit_price=?,
                             commission_total=?, swap_total=?, fee_total=?,
-                            gross_pnl=?, net_pnl=?, close_reason=?, duration_seconds=?, updated_utc=?
+                            gross_pnl=?, net_pnl=?, close_reason=?, duration_seconds=?,
+                            time_to_tp_seconds=?, time_to_sl_seconds=?, closed_under_60s=?,
+                            mfe_usd=?, mae_usd=?, mfe_r=?, mae_r=?,
+                            mfe_price=?, mae_price=?, mfe_ts_utc=?, mae_ts_utc=?,
+                            milestone_times_json=?, excursion_samples=?, excursion_quality=?, excursion_coverage=?,
+                            updated_utc=?
                         WHERE position_id=?
                         """,
                         (
                             close_utc,
+                            close_ms,
                             float(last_out.price),
                             round(comm, 4),
                             round(swap, 4),
@@ -832,6 +1006,21 @@ class ExecutionManager:
                             net,
                             close_reason,
                             duration,
+                            time_to_tp,
+                            time_to_sl,
+                            closed_under_60s,
+                            exc["mfe_usd"],
+                            exc["mae_usd"],
+                            exc["mfe_r"],
+                            exc["mae_r"],
+                            exc["mfe_price"],
+                            exc["mae_price"],
+                            exc["mfe_ts_utc"],
+                            exc["mae_ts_utc"],
+                            json.dumps(exc["milestones"], ensure_ascii=False),
+                            exc["samples"],
+                            exc["quality"],
+                            exc["coverage"],
                             self.clock.iso_now(),
                             pid,
                         ),
@@ -846,8 +1035,289 @@ class ExecutionManager:
                     f"Posición {pid} ({row['modality']}) cerrada por {close_reason}: Neto USD {net:.2f}",
                     modality=str(row["modality"]),
                     symbol=str(row["symbol"]),
-                    detail={"position_id": pid, "net_pnl": net, "close_reason": close_reason},
+                    detail={"position_id": pid, "net_pnl": net, "close_reason": close_reason, "excursion_coverage": exc["coverage"]},
                 )
+
+    def _reconcile_pending_attempts(self, nl_open: dict[int, Any], now_utc: int) -> None:
+        """Reconcilia órdenes diferidas por latencia (PENDING_FILL) una vez arribadas al broker."""
+        pending_attempts = self.db.query_all("SELECT * FROM execution_attempts WHERE state='PENDING_FILL'")
+        if not pending_attempts:
+            return
+        rejected_by_order = {int(r["order"]): r for r in (getattr(self.gw, "rejected_orders", []) or [])}
+
+        for att in pending_attempts:
+            att_id = str(att["attempt_id"])
+            order_tk = int(att.get("order_ticket") or 0)
+            req_wrap = json.loads(att.get("request_json") or "{}")
+            pctx = req_wrap.get("pending_context") or {}
+            reservation_id = str(pctx.get("reservation_id") or "")
+            spec = self.gw.ensure_symbol(str(att["symbol"]))
+            if spec is None:
+                continue
+
+            if order_tk in rejected_by_order:
+                rej = rejected_by_order[order_tk]
+                self._update_attempt(
+                    att_id,
+                    "REJECTED",
+                    int(rej.get("retcode") or -1),
+                    order_tk,
+                    0,
+                    None,
+                    None,
+                    None,
+                    str(rej.get("reason") or "Rechazada al arribar al broker"),
+                    rej,
+                )
+                if reservation_id:
+                    self.budget_mgr.release_reservation(reservation_id, "RELEASED")
+                continue
+
+            pos_obj = next((p for p in nl_open.values() if int(p.ticket) == order_tk or int(p.identifier) == order_tk), None)
+            meta_plan = self._build_plan_from_attempt(att, pctx)
+            if pos_obj is not None and meta_plan is not None:
+                pos_id = int(pos_obj.identifier)
+                fill_ms = getattr(pos_obj, "fill_time_msc", None)
+                self._update_attempt(
+                    att_id,
+                    "FILLED",
+                    10009,
+                    order_tk,
+                    0,
+                    pos_id,
+                    float(pos_obj.price_open),
+                    float(pos_obj.volume),
+                    "Orden diferida ejecutada en broker",
+                    {"order": order_tk, "fill_price": float(pos_obj.price_open)},
+                    fill_time_msc=int(fill_ms) if fill_ms is not None else None,
+                )
+                self._verify_and_remediate_post_fill(
+                    modality=str(att["modality"]),
+                    magic=int(att["magic"]),
+                    spec=spec,
+                    pos_obj=pos_obj,
+                    plan=meta_plan,
+                    reservation_id=reservation_id,
+                    session_name=str(pctx.get("session_name") or ""),
+                    entry_reason=str(pctx.get("entry_reason") or ""),
+                    setup_id=str(att["setup_id"]),
+                    context_snapshot=dict(pctx.get("context_snapshot") or {}),
+                    now_utc=now_utc,
+                )
+                continue
+
+            # Si ya abrió y cerró dentro del mismo intervalo advance_to antes de conciliarse aquí
+            start_dt = datetime.fromtimestamp(max(0, now_utc - 86400), tz=UTC)
+            end_dt = datetime.fromtimestamp(now_utc + 3600, tz=UTC)
+            deals = self.gw.history_deals_get(start_dt, end_dt, position_id=order_tk) or []
+            ins = [d for d in deals if int(d.entry) == 0]
+            outs = [d for d in deals if int(d.entry) in (1, 3)]
+            if ins and outs and meta_plan is not None:
+                in_d = ins[0]
+                fill_ms = int(getattr(in_d, "time_msc", mt5_server_ts_to_utc(int(in_d.time)) * 1000))
+                self._update_attempt(
+                    att_id,
+                    "FILLED_AND_CLOSED",
+                    10009,
+                    order_tk,
+                    int(in_d.ticket),
+                    order_tk,
+                    float(in_d.price),
+                    float(in_d.volume),
+                    "Orden diferida ejecutada y cerrada en broker",
+                    {"order": order_tk, "fill_price": float(in_d.price)},
+                    fill_time_msc=fill_ms,
+                )
+                fake_pos = type(
+                    "ClosedDeferredPos",
+                    (),
+                    {
+                        "identifier": order_tk,
+                        "ticket": order_tk,
+                        "time": int(in_d.time),
+                        "open_time_msc": fill_ms,
+                        "fill_time_msc": fill_ms,
+                        "sl_tp_active_from_msc": fill_ms,
+                        "signal_time_msc": att.get("signal_time_msc"),
+                        "request_time_msc": att.get("request_time_msc"),
+                        "broker_arrival_time_msc": att.get("broker_arrival_time_msc"),
+                        "sl": meta_plan.sl_price,
+                        "tp": meta_plan.tp_price,
+                    },
+                )()
+                self._record_open_position(
+                    fake_pos,
+                    str(att["modality"]),
+                    meta_plan,
+                    float(in_d.price),
+                    float(in_d.volume),
+                    meta_plan.expected_rr,
+                    meta_plan.reserved_risk_usd,
+                    str(pctx.get("session_name") or ""),
+                    str(pctx.get("entry_reason") or ""),
+                    str(att["setup_id"]),
+                    dict(pctx.get("context_snapshot") or {}),
+                    reservation_id,
+                )
+
+    @staticmethod
+    def _build_plan_from_attempt(att: dict[str, Any], pctx: dict[str, Any]) -> TradePlan | None:
+        from .models import LiquidityLevel
+        from .risk import TradePlan
+
+        try:
+            direction = Side(str(att["direction"]))
+            tp_lim = pctx.get("tp_limit_price")
+            dummy_target = (
+                LiquidityLevel(
+                    level_id="RESTORED_TARGET",
+                    symbol=str(att["symbol"]),
+                    level_type=str(pctx.get("target_level_type") or "LIQUIDITY"),
+                    direction_side="HIGH" if direction == Side.BUY else "LOW",
+                    price=float(tp_lim),
+                    formed_at_utc=0,
+                    available_from_utc=0,
+                    origin_session="",
+                    operational_date="",
+                )
+                if tp_lim is not None
+                else None
+            )
+            return TradePlan(
+                approved=True,
+                symbol=str(att["symbol"]),
+                direction=direction,
+                entry_price=float(att["requested_price"]),
+                sl_price=float(att["sl_price"]),
+                tp_price=float(att["tp_price"]),
+                volume=float(att["volume"]),
+                risk_usd=float(att["reserved_risk_usd"]),
+                reserved_risk_usd=float(att["reserved_risk_usd"]),
+                commission_usd=float(pctx.get("commission_usd") or 0.0),
+                swap_usd=float(pctx.get("swap_usd") or 0.0),
+                net_tp_usd=float(att["reserved_risk_usd"]) * float(att["expected_rr"]),
+                expected_rr=float(att["expected_rr"]),
+                target_level=dummy_target,
+                reason="Plan diferido reconstruido",
+                tp_limit_price=float(tp_lim) if tp_lim is not None else None,
+                sl_before_margin=pctx.get("sl_before_margin"),
+                sl_audit=dict(pctx.get("sl_audit") or {}),
+            )
+        except Exception:
+            return None
+
+    def _reconstruct_closed_excursion(
+        self,
+        row: dict[str, Any],
+        open_ms: int,
+        close_ms: int,
+        risk_usd: float,
+        comm: float,
+        swap: float,
+    ) -> dict[str, Any]:
+        pid = int(row["position_id"])
+        if hasattr(self.gw, "get_position_excursion"):
+            vb_exc = self.gw.get_position_excursion(pid)
+            if vb_exc is not None:
+                cov = str(vb_exc.get("coverage") or "VERIFICADA_TICK")
+                samples = int(vb_exc.get("samples") or 0)
+                return {
+                    "mfe_usd": round(float(vb_exc.get("mfe_usd") or 0.0), 4),
+                    "mae_usd": round(float(vb_exc.get("mae_usd") or 0.0), 4),
+                    "mfe_r": round(float(vb_exc.get("mfe_r") or 0.0), 3),
+                    "mae_r": round(float(vb_exc.get("mae_r") or 0.0), 3),
+                    "mfe_price": vb_exc.get("mfe_price"),
+                    "mae_price": vb_exc.get("mae_price"),
+                    "mfe_ts_utc": vb_exc.get("mfe_ts_utc"),
+                    "mae_ts_utc": vb_exc.get("mae_ts_utc"),
+                    "milestones": dict(vb_exc.get("milestones") or {}),
+                    "samples": samples,
+                    "quality": "COMPLETA" if cov == "VERIFICADA_TICK" else ("PARCIAL" if samples > 0 else "SIN_MUESTRAS"),
+                    "coverage": cov,
+                }
+
+        # Reconstrucción en modo DEMO usando ticks reales MT5 [open, close] si el gateway los soporta
+        sym = str(row["symbol"])
+        is_buy = str(row["direction"]) == "BUY"
+        vol = float(row["volume"])
+        entry = float(row["entry_price"])
+        if hasattr(self.gw, "copy_ticks_range") and risk_usd > 0:
+            try:
+                spec = self.gw.ensure_symbol(sym)
+                bsym = spec.broker_symbol if spec else sym
+                s_dt = datetime.fromtimestamp(max(0, (open_ms // 1000) - 1), tz=UTC)
+                e_dt = datetime.fromtimestamp((close_ms // 1000) + 1, tz=UTC)
+                raw_ticks = self.gw.copy_ticks_range(bsym, s_dt, e_dt)
+                if raw_ticks is not None and len(raw_ticks) > 0:
+                    mfe_usd = 0.0
+                    mae_usd = 0.0
+                    mfe_px = entry
+                    mae_px = entry
+                    mfe_ts = open_ms / 1000.0
+                    mae_ts = open_ms / 1000.0
+                    milestones: dict[str, Any] = {}
+                    samples = 0
+                    comm_abs = abs(comm)
+                    for tk in raw_ticks:
+                        t_ms = int(getattr(tk, "time_msc", 0) or (tk["time_msc"] if isinstance(tk, dict) else int(tk["time_msc"])))
+                        if t_ms <= open_ms or t_ms > close_ms:
+                            continue
+                        px = float(tk["bid"] if is_buy else tk["ask"])
+                        pnl = self.gw.calc_profit(0 if is_buy else 1, bsym, vol, entry, px)
+                        if pnl is None:
+                            continue
+                        samples += 1
+                        if pnl > mfe_usd:
+                            mfe_usd = pnl
+                            mfe_px = px
+                            mfe_ts = t_ms / 1000.0
+                        if pnl < mae_usd:
+                            mae_usd = pnl
+                            mae_px = px
+                            mae_ts = t_ms / 1000.0
+                        net_r = (pnl - comm_abs + swap) / risk_usd
+                        for lvl_r in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0):
+                            km = f"{lvl_r:.1f}R"
+                            if km not in milestones and net_r >= lvl_r - 1e-9:
+                                milestones[km] = {"ts_utc": t_ms / 1000.0, "r": lvl_r, "price": px}
+                    if samples > 0:
+                        return {
+                            "mfe_usd": round(max(0.0, mfe_usd), 4),
+                            "mae_usd": round(min(0.0, mae_usd), 4),
+                            "mfe_r": round(max(0.0, mfe_usd) / risk_usd, 3),
+                            "mae_r": round(min(0.0, mae_usd) / risk_usd, 3),
+                            "mfe_price": mfe_px,
+                            "mae_price": mae_px,
+                            "mfe_ts_utc": mfe_ts,
+                            "mae_ts_utc": mae_ts,
+                            "milestones": milestones,
+                            "samples": samples,
+                            "quality": "COMPLETA",
+                            "coverage": "VERIFICADA_TICK",
+                        }
+            except Exception:
+                pass
+
+        # Respaldo explícito cuando no hay ticks suficientes
+        try:
+            old_m = json.loads(row.get("milestone_times_json") or "{}")
+        except Exception:
+            old_m = {}
+        samples = int(row.get("excursion_samples") or 0)
+        return {
+            "mfe_usd": float(row.get("mfe_usd") or 0.0),
+            "mae_usd": float(row.get("mae_usd") or 0.0),
+            "mfe_r": float(row.get("mfe_r") or 0.0),
+            "mae_r": float(row.get("mae_r") or 0.0),
+            "mfe_price": row.get("mfe_price"),
+            "mae_price": row.get("mae_price"),
+            "mfe_ts_utc": row.get("mfe_ts_utc"),
+            "mae_ts_utc": row.get("mae_ts_utc"),
+            "milestones": old_m,
+            "samples": samples,
+            "quality": "PARCIAL" if samples > 0 else "SIN_MUESTRAS",
+            "coverage": "ESTIMADA_INCOMPLETA" if samples > 0 else "SIN_MUESTRAS",
+        }
 
     def _infer_close_reason(self, position_id: int, close_deal: Any) -> str:
         if position_id in self._pending_close_reasons:
@@ -883,6 +1353,8 @@ class ExecutionManager:
         error_message: str,
         req: dict[str, Any],
         resp: dict[str, Any],
+        signal_time_msc: int | None = None,
+        request_time_msc: int | None = None,
     ) -> None:
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -891,8 +1363,9 @@ class ExecutionManager:
                     attempt_id, ts_utc, setup_id, modality, magic, symbol, direction,
                     volume, requested_price, sl_price, tp_price, expected_rr, reserved_risk_usd,
                     state, retcode, order_ticket, deal_ticket, position_id,
-                    executed_price, executed_volume, error_message, request_json, response_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    executed_price, executed_volume, error_message, request_json, response_json,
+                    signal_time_msc, request_time_msc
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     attempt_id,
@@ -918,6 +1391,8 @@ class ExecutionManager:
                     error_message,
                     json.dumps(req, default=str),
                     json.dumps(resp, default=str),
+                    signal_time_msc,
+                    request_time_msc,
                 ),
             )
 
@@ -933,13 +1408,17 @@ class ExecutionManager:
         executed_volume: float | None,
         error_message: str,
         resp: dict[str, Any],
+        broker_arrival_time_msc: int | None = None,
+        fill_time_msc: int | None = None,
     ) -> None:
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
                 UPDATE execution_attempts
                 SET state=?, retcode=?, order_ticket=?, deal_ticket=?, position_id=?,
-                    executed_price=?, executed_volume=?, error_message=?, response_json=?
+                    executed_price=?, executed_volume=?, error_message=?, response_json=?,
+                    broker_arrival_time_msc=COALESCE(?, broker_arrival_time_msc),
+                    fill_time_msc=COALESCE(?, fill_time_msc)
                 WHERE attempt_id=?
                 """,
                 (
@@ -952,6 +1431,8 @@ class ExecutionManager:
                     executed_volume,
                     error_message,
                     json.dumps(resp, default=str),
+                    broker_arrival_time_msc,
+                    fill_time_msc,
                     attempt_id,
                 ),
             )

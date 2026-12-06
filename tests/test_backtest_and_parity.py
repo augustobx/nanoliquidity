@@ -165,9 +165,15 @@ def test_virtual_broker_realism_spread_gap_latency_rollover_and_ohlc_ambiguity()
             "comment": "test",
         }
     )
-    assert res.retcode == 10009
-    # Entró usando tick +1s (ask=3700.25) + 2 ticks de slippage (0.02) = 3700.27
-    assert res.price == pytest.approx(3700.27, abs=1e-6)
+    # Con latencia=1000ms la orden queda en cola pendiente hasta broker_arrival_time (t0 + 1.0s)
+    assert res.retcode == 10008 and res.pending is True
+    assert len(vb.positions) == 0
+    vb.advance_to(float(t0) + 0.5)
+    assert len(vb.positions) == 0  # Aún no ha arribado al broker
+
+    vb.advance_to(float(t0 + 1))
+    assert len(vb.positions) == 1
+    assert vb.positions[0].price_open == pytest.approx(3700.25 + 0.02, abs=1e-6)  # ask 3700.25 + 2 ticks slippage = 3700.27
     assert vb.position_certification[res.order] == "VERIFIED"
 
     # Avanzar atravesando rollover 17:00 NY miércoles (triple swap en XAUUSD) y el gap del SL
@@ -350,43 +356,52 @@ def _build_multi_day_gold_scenario(start_active_utc: int):
     mss_open = sweep_open + 300
     m1_trig_open = mss_open + 300
 
-    # Día operativo previo en XAUUSD entre 3700.0 (PDL) y 3740.0 (PDH)
+    # Día operativo previo con PDH=3760.0 / PDL=3700.0; luego oscila sin tocar 3760/3700 para preservar niveles AVAILABLE
+    london_end = start_active_utc + 7 * 3600
     t = warmup_start
     ticks_xau: list[tuple[int, float, float]] = []
     while t < end_utc:
-        if t < sweep_open - 6 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3715.0, 3740.0, 3700.0, 3710.0))
-        elif t == sweep_open - 6 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3702.0, 3703.0, 3701.0, 3702.5))
-        elif t == sweep_open - 5 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3702.5, 3704.0, 3702.0, 3703.5))
-        elif t == sweep_open - 4 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3703.5, 3704.8, 3703.0, 3704.0))  # SH M5 = 3704.8
-        elif t == sweep_open - 3 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3704.0, 3704.5, 3701.5, 3702.0))
-        elif t == sweep_open - 2 * 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3702.0, 3703.0, 3700.5, 3701.0))
-        elif t == sweep_open - 300:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3701.0, 3702.0, 3700.2, 3700.5))
+        if t < start_active_utc - 86400:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3715.0, 3760.0, 3700.0, 3710.0))
+        elif t < start_active_utc:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3715.0, 3750.0, 3702.0, 3710.0))
+        elif t < london_end:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3715.0, 3745.0, 3700.2, 3710.0))
+        elif t < sweep_open - 6 * 300:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3715.0, 3735.0, 3700.3, 3710.0))
+        elif t < sweep_open:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3701.5, 3703.5, 3700.2, 3700.5))
         elif t == sweep_open:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3700.5, 3701.2, 3698.5, 3700.9))  # Sweep PDL + reclaim
-        elif t == mss_open:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3700.9, 3705.6, 3700.6, 3705.2))  # MSS > 3704.8
-        elif t <= mss_open + 3600:
-            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3705.2, 3745.0, 3704.5, 3742.0))  # Hacia TP ~ 3733+
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3700.5, 3701.5, 3698.5, 3700.9))  # Sweep PDL + reclaim M5
+        elif t < sweep_open + 900:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3701.0, 3703.4, 3700.5, 3703.2))  # M1 pivot + ruptura sin tocar PDH
+        elif t <= sweep_open + 3600:
+            bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3703.2, 3762.0, 3702.5, 3758.0))
         else:
             bars[("XAUUSD", "M5")].append(make_bar("XAUUSD", "M5", t, 3720.0, 3722.0, 3718.0, 3720.5))
 
         bars[("NAS100", "M5")].append(make_bar("NAS100", "M5", t, 27050.0, 27070.0, 27040.0, 27060.0))
         t += 300
 
-    # Barras M1 y ticks alrededor de los momentos clave
+    # Barras M1: tras sweep_open.close_time (reclaim), formar pivote M1 2+2 (SH=3702.5 en +2m, confirmado en +4m) y romper en +5m!
     t = warmup_start
+    rec_done = sweep_open + 300
+    m1_trig_open = rec_done + 5 * 60
     while t < end_utc:
-        if t == m1_trig_open:
-            b = make_bar("XAUUSD", "M1", t, 3704.9, 3705.4, 3704.75, 3705.3)
+        if t == rec_done:
+            b = make_bar("XAUUSD", "M1", t, 3700.8, 3701.4, 3700.6, 3701.2)
+        elif t == rec_done + 60:
+            b = make_bar("XAUUSD", "M1", t, 3701.2, 3701.9, 3701.0, 3701.7)
+        elif t == rec_done + 120:
+            b = make_bar("XAUUSD", "M1", t, 3701.7, 3702.5, 3701.5, 3702.0)  # Centro Pivot High 2+2 = 3702.5
+        elif t == rec_done + 180:
+            b = make_bar("XAUUSD", "M1", t, 3702.0, 3702.2, 3701.2, 3701.4)
+        elif t == rec_done + 240:
+            b = make_bar("XAUUSD", "M1", t, 3701.4, 3701.9, 3701.1, 3701.7)  # Confirma Pivot 3702.5
+        elif t == m1_trig_open:
+            b = make_bar("XAUUSD", "M1", t, 3701.7, 3703.4, 3701.6, 3703.2)  # Ruptura confirmada M1!
         elif m1_trig_open < t <= m1_trig_open + 1200:
-            b = make_bar("XAUUSD", "M1", t, 3705.3, 3742.0, 3705.0, 3741.0)
+            b = make_bar("XAUUSD", "M1", t, 3703.2, 3755.0, 3703.0, 3752.0)  # Sube hacia TP fijo 4R (~3721)
         else:
             b = make_bar("XAUUSD", "M1", t, 3705.0, 3706.0, 3704.5, 3705.1)
         bars[("XAUUSD", "M1")].append(b)
@@ -394,7 +409,7 @@ def _build_multi_day_gold_scenario(start_active_utc: int):
         if t >= start_active_utc - 60:
             ticks_xau.append((b.close_time * 1000, b.close, round(b.close + 0.1, 2)))
             if m1_trig_open < t <= m1_trig_open + 600:
-                ticks_xau.append(((b.open_time + 30) * 1000, 3741.5, 3741.7))
+                ticks_xau.append(((b.open_time + 30) * 1000, 3725.0, 3725.2))
         t += 60
 
     return warmup_start, end_utc, sweep_open, m1_trig_open, bars, ticks_xau
@@ -565,9 +580,8 @@ def test_mandatory_strategic_parity_demo_trace_vs_virtual_replay(temp_env):
     eng.last_calendar_refresh_utc = start_ts
     eng.run_once(now_utc=start_ts)
 
-    # Sweep + MSS + M1 trigger
-    b_sweep = make_bar("XAUUSD", "M5", t_now - 3 * 300, 3700.5, 3701.0, 3698.5, 3700.8)
-    b_mss = make_bar("XAUUSD", "M5", t_now - 2 * 300, 3700.8, 3705.8, 3700.5, 3705.2)
+    # Barrido + reclaim M5 -> pivote M1 (2+2) y ruptura confirmada M1 dentro de 15m
+    b_sweep = make_bar("XAUUSD", "M5", t_now - 3 * 300, 3700.5, 3701.2, 3698.5, 3700.8)
     gw.bars[("XAUUSD", "M5")].append(b_sweep)
     gw.now_utc = b_sweep.close_time
     for k in range(5):
@@ -576,18 +590,25 @@ def test_mandatory_strategic_parity_demo_trace_vs_virtual_replay(temp_env):
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    gw.bars[("XAUUSD", "M5")].append(b_mss)
-    gw.now_utc = b_mss.close_time
-    for k in range(5):
-        gw.bars[("XAUUSD", "M1")].append(make_bar("XAUUSD", "M1", b_mss.open_time + k * 60, 3701.0, 3705.5, 3700.8, 3705.0))
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.1, 3705.2)
+    # Velas M1 después del reclaim formando Swing High 2+2 (3702.5) y rompiendo al cierre 6
+    m1_after = [
+        (3700.8, 3701.4, 3700.6, 3701.2),
+        (3701.2, 3701.9, 3701.0, 3701.7),
+        (3701.7, 3702.5, 3701.5, 3702.0),
+        (3702.0, 3702.2, 3701.2, 3701.4),
+        (3701.4, 3701.9, 3701.1, 3701.7),
+    ]
+    for k, px in enumerate(m1_after):
+        gw.bars[("XAUUSD", "M1")].append(make_bar("XAUUSD", "M1", b_sweep.close_time + k * 60, *px))
+    gw.now_utc = b_sweep.close_time + 5 * 60
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.6, 3701.7)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    m1_trig = make_bar("XAUUSD", "M1", b_mss.close_time, 3704.9, 3705.4, 3704.75, 3705.3)
+    m1_trig = make_bar("XAUUSD", "M1", b_sweep.close_time + 5 * 60, 3701.7, 3703.4, 3701.6, 3703.2)
     gw.bars[("XAUUSD", "M1")].append(m1_trig)
     gw.now_utc = m1_trig.close_time
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3705.2, 3705.3)
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3703.1, 3703.2)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
     eng.shutdown()

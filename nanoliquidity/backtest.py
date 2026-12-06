@@ -24,9 +24,18 @@ from .config import load_config, validate_config
 from .db import Database
 from .engine import NanoLiquidityEngine
 from .history_downloader import CoverageReport, HistoryWarehouse
-from .models import Bar, ModalityId, OperationalMode, SymbolSpec
-from .parity import compute_code_manifest
-from .time_utils import TIMEFRAME_SECONDS, TZ_ARG, TZ_NY, UTC, arg_date_bounds, arg_day_bounds
+from .models import ENGINE_VERSION, Bar, ModalityId, OperationalMode, SymbolSpec
+from .parity import ChronologicalEventPlanner, compute_code_manifest
+from .time_utils import (
+    TIMEFRAME_SECONDS,
+    TZ_ARG,
+    TZ_NY,
+    UTC,
+    arg_date_bounds,
+    arg_day_bounds,
+    us_known_early_close_ny,
+    us_observed_holiday,
+)
 from .virtual_broker import VirtualBrokerConfig, VirtualBrokerGateway
 
 
@@ -236,6 +245,9 @@ class BacktestStore:
             if cur_ts > 0
             else ""
         )
+        met = row.get("metrics") or {}
+        cm = row.get("code_manifest") or {}
+        row["engine_version"] = str(met.get("engine_version") or cm.get("engine_version") or "1.0.0")
         return row
 
     def request_pause(self, run_id: str) -> None:
@@ -380,20 +392,39 @@ def _classify_days(
         if wd == 5:
             # Sábado ART: sin sesión regular MT5 (solo posibles minutos residuales pre-cierre)
             status = "NO_OPERATIVO_FIN_DE_SEMANA"
+            integrity_status = "FIN_DE_SEMANA"
         elif wd == 6:
             # Domingo ART: apertura parcial nocturna (17:00 NY / 19:00 ART), válido si hay datos o trades
             if total_m5 >= 12 or day_trades:
                 status = "VALIDO"
+                integrity_status = "DOMINGO_APERTURA" if day_trades else "DOMINGO_APERTURA"
             else:
                 status = "NO_OPERATIVO_DOMINGO"
+                integrity_status = "FIN_DE_SEMANA"
         else:
-            # Lunes a Viernes: día operativo estándar. Exigir mínimo de velas M5 en al menos los activos habilitados
-            min_per_sym = 60  # al menos 5h de barras M5 para evitar considerar válido un día casi vacío (salvo feriados completos que se reportan)
-            has_data = all(sym_counts[sym] >= min_per_sym for sym in active_symbols)
-            if has_data or day_trades:
+            # Lunes a Viernes: verificar feriado/cierre anticipado vs día completo esperado (~276 velas M5/día)
+            hol = us_observed_holiday(cur)
+            early = us_known_early_close_ny(cur)
+            min_full = 220  # >=80% de las ~276 velas M5 esperadas en jornada completa con mantenimiento 1h
+            min_partial = 60  # mínimo para cierre anticipado / festivo parcial verificable
+            has_full = all(sym_counts[sym] >= min_full for sym in active_symbols)
+            has_partial = all(sym_counts[sym] >= min_partial for sym in active_symbols)
+            if has_full:
                 status = "VALIDO"
+                integrity_status = "COMPLETO" if day_trades else "SIN_OPERACIONES"
+            elif has_partial and (early is not None or hol is not None or day_trades):
+                status = "VALIDO"
+                integrity_status = "PARCIAL"
+            elif total_m5 == 0 and hol is not None and not day_trades:
+                status = "NO_OPERATIVO_FERIADO"
+                integrity_status = "FERIADO_SIN_SESION"
+            elif has_partial:
+                # Sesión parcialmente cubierta (<80% barras sin feriado declarado): contar como PARCIAL documentado o excluido si faltan datos críticos
+                status = "VALIDO"
+                integrity_status = "PARCIAL"
             else:
                 status = "EXCLUIDO_DATOS_INSUFICIENTES"
+                integrity_status = "EXCLUIDO_FALTA_DATOS"
                 excluded_days.append(d_iso)
 
         if status == "VALIDO":
@@ -413,6 +444,7 @@ def _classify_days(
                 "date": d_iso,
                 "weekday": cur.strftime("%a"),
                 "status": status,
+                "integrity_status": integrity_status,
                 "m5_counts": sym_counts,
                 "trades": len(day_trades),
                 "wins": day_wins,
@@ -425,14 +457,21 @@ def _classify_days(
         )
         cur += timedelta(days=1)
 
+    complete_days = sum(1 for d in days_list if d["status"] == "VALIDO" and d["integrity_status"] in ("COMPLETO", "SIN_OPERACIONES"))
+    partial_days = sum(1 for d in days_list if d["status"] == "VALIDO" and d["integrity_status"] == "PARCIAL")
+    sunday_days = sum(1 for d in days_list if d["status"] == "VALIDO" and d["integrity_status"] == "DOMINGO_APERTURA")
     summary = {
         "valid_operational_days": valid_days,
+        "complete_days": complete_days,
+        "partial_days": partial_days,
+        "sunday_open_days": sunday_days,
         "excluded_insufficient_data_days": len(excluded_days),
         "excluded_dates": excluded_days,
         "positive_days": positive_days,
         "negative_days": negative_days,
         "zero_trade_days": zero_trade_days,
         "days_ge_100_usd": days_ge_100,
+        "denominator_policy": "COMPLETO + SIN_OPERACIONES + PARCIAL + DOMINGO_APERTURA (excluye sábados, feriados sin sesión y EXCLUIDO_FALTA_DATOS)",
     }
     return days_list, summary
 
@@ -607,11 +646,16 @@ def compute_backtest_report(
     signals_total = int((db.query_one("SELECT COUNT(*) AS n FROM signals") or {}).get("n") or 0)
     signals_accepted = int((db.query_one("SELECT COUNT(*) AS n FROM signals WHERE accepted=1") or {}).get("n") or 0)
     signals_h1_rejected = int((db.query_one("SELECT COUNT(*) AS n FROM signals WHERE rejected_only_by_h1=1") or {}).get("n") or 0)
+    excursion_audit = AccountingService.compute_excursion_audit(enriched_trades)
+    funnel = AccountingService.compute_funnel_report(db, engine_version=ENGINE_VERSION)
+    planned_rr_vals = [float(t.get("expected_rr") or t.get("fill_rr") or 0.0) for t in enriched_trades if (t.get("expected_rr") or t.get("fill_rr"))]
 
     eps = round(processed_events / elapsed_seconds, 1) if elapsed_seconds > 0 else 0.0
 
     summary = {
         "run_id": run_id,
+        "engine_version": ENGINE_VERSION,
+        "tp_method": "FIXED_4R",
         "initial_capital_usd": round(init_cap, 2),
         "final_capital_usd": final_cap,
         "net_usd": net_usd,
@@ -625,6 +669,8 @@ def compute_backtest_report(
         "profit_factor": base_metrics["profit_factor"],
         "expectancy_usd": base_metrics["expectancy_usd"],
         "effective_rr": base_metrics["effective_rr"],
+        "rr_planned_avg": round(sum(planned_rr_vals) / len(planned_rr_vals), 3) if planned_rr_vals else None,
+        "rr_planned_max": round(max(planned_rr_vals), 3) if planned_rr_vals else None,
         "cumulative_r": base_metrics["cumulative_r"],
         "gross_profit_usd": base_metrics["gross_profit_usd"],
         "gross_loss_usd": base_metrics["gross_loss_usd"],
@@ -643,6 +689,7 @@ def compute_backtest_report(
         "valid_operational_days": day_summary["valid_operational_days"],
         "excluded_insufficient_data_days": day_summary["excluded_insufficient_data_days"],
         "excluded_dates": day_summary["excluded_dates"],
+        "day_classification_summary": day_summary,
         "positive_days": day_summary["positive_days"],
         "negative_days": day_summary["negative_days"],
         "zero_trade_days": day_summary["zero_trade_days"],
@@ -670,9 +717,12 @@ def compute_backtest_report(
     }
 
     return {
+        "engine_version": ENGINE_VERSION,
         "summary": summary,
         "config": asdict(cfg),
         "code_manifest": code_manifest,
+        "excursion_audit": excursion_audit,
+        "funnel": funnel,
         "monthly_breakdown": monthly_breakdown,
         "daily_breakdown": daily_breakdown,
         "by_modality": by_modality,
@@ -912,7 +962,7 @@ class BacktestRunner:
         report_path, run_db_path = _resolve_run_files(self.store, run_row)
         ckpt_path = run_dir / "checkpoint.pkl"
 
-        # Construir línea de tiempo cronológica sobre cierres reales de velas M1 (con calentamiento incluido)
+        # Construir planificador cronológico común (cierres M1/M5/M15/H1 + sesiones/ORB/rollover/noticias + llegadas diferidas)
         active_syms = cfg.active_symbols()
         m1_closes_set: set[int] = set()
         m5_bars_by_sym: dict[str, list[Bar]] = {}
@@ -935,7 +985,12 @@ class BacktestRunner:
             )
             raise RuntimeError("No hay suficientes velas históricas M1 en el rango solicitado")
 
-        total_events = len(timeline)
+        planner = ChronologicalEventPlanner(float(timeline[0]), float(cfg.end_utc), [float(x) for x in timeline])
+        planner.schedule_session_and_rollover_boundaries(warmup_start, cfg.end_utc)
+        if cfg.apply_news_filter and cal_events:
+            planner.schedule_news_boundaries(cal_events, warmup_start, cfg.end_utc)
+
+        total_events = planner.remaining_approx
         self.store.update_run(
             run_id,
             status="RUNNING",
@@ -947,6 +1002,7 @@ class BacktestRunner:
 
         # Restaurar checkpoint si corresponde
         start_idx = 0
+        resume_after_utc: float | None = None
         equity_curve: list[dict[str, Any]] = []
         elapsed_prior = float(run_row.get("elapsed_seconds") or 0.0)
         vbroker_state: dict[str, Any] | None = None
@@ -955,10 +1011,11 @@ class BacktestRunner:
             with ckpt_path.open("rb") as fh:
                 ck = pickle.load(fh)
             start_idx = int(ck["next_idx"])
+            resume_after_utc = float(ck.get("last_t_utc", timeline[min(start_idx, len(timeline) - 1)]))
             equity_curve = list(ck["equity_curve"])
             vbroker_state = ck["vbroker_state"]
             engine_ckpt = ck["engine_state"]
-            initial_ts = float(timeline[min(start_idx, total_events - 1)])
+            initial_ts = float(resume_after_utc)
         else:
             initial_ts = float(timeline[0])
 
@@ -1023,24 +1080,34 @@ class BacktestRunner:
         ckpt_step = max(100, int(cfg.checkpoint_interval_events or 2000))
 
         try:
-            for idx in range(start_idx, total_events):
-                t = timeline[idx]
+            idx = start_idx
+            while planner.has_next():
+                t, _ev_kinds = planner.pop_next_timestamp()
+                if resume_after_utc is not None and t <= resume_after_utc + 1e-9:
+                    continue
+                t_sec = int(t)
                 clock.set_time(float(t))
                 if t >= cfg.start_utc and engine.cfg["operational_mode"] != OperationalMode.BACKTEST.value:
                     engine.cfg["operational_mode"] = OperationalMode.BACKTEST.value
 
                 vbroker.advance_to(float(t))
-                engine.run_once(t)
+                engine.run_once(t_sec)
+
+                # Si se encoló orden diferida por latencia, programar su instante exacto de llegada en el planificador común
+                next_pend = vbroker.next_pending_arrival_utc()
+                if next_pend is not None and next_pend > float(t) + 1e-6:
+                    planner.push(next_pend, "PENDING_ARRIVAL")
 
                 # Registrar punto de equity ante cierres o muestreo horario en fase activa
                 closed_deals_now = len([d for d in vbroker.deals if d.entry == 1])
-                if t >= cfg.start_utc and (closed_deals_now != last_closed_deals or idx % 60 == 0 or t == cfg.end_utc):
+                if t >= cfg.start_utc and (closed_deals_now != last_closed_deals or idx % 60 == 0 or t_sec >= cfg.end_utc):
                     eq_now, _ = vbroker._compute_equity_and_margin()
-                    equity_curve.append({"time_utc": int(t), "balance": round(vbroker.balance, 2), "equity": round(eq_now, 2)})
+                    equity_curve.append({"time_utc": t_sec, "balance": round(vbroker.balance, 2), "equity": round(eq_now, 2)})
                     last_closed_deals = closed_deals_now
 
                 # Sondeo periódico de pausa/cancelación y guardado de checkpoints
-                should_check = (idx % 200 == 0) or (idx == total_events - 1)
+                idx += 1
+                should_check = (idx % 200 == 0) or (not planner.has_next())
                 if should_check:
                     pause_req, cancel_req = self.store.get_flags(run_id)
                     elapsed_now = elapsed_prior + (time.perf_counter() - t0)
@@ -1051,34 +1118,34 @@ class BacktestRunner:
                             run_id,
                             status="CANCELLED",
                             phase="CANCELADO",
-                            processed_events=idx + 1,
-                            current_utc=t,
+                            processed_events=idx,
+                            current_utc=t_sec,
                             closed_trades=closed_deals_now,
                             elapsed_seconds=round(elapsed_now, 3),
-                            events_per_second=round((idx - start_idx + 1) / max(0.001, time.perf_counter() - t0), 1),
+                            events_per_second=round((idx - start_idx) / max(0.001, time.perf_counter() - t0), 1),
                             finished_utc=datetime.now(tz=UTC).isoformat(),
                         )
-                        return {"run_id": run_id, "status": "CANCELLED", "processed_events": idx + 1, "total_events": total_events}
+                        return {"run_id": run_id, "status": "CANCELLED", "processed_events": idx, "total_events": max(total_events, idx)}
 
                     if pause_req or (idx > start_idx and (idx - start_idx) % ckpt_step == 0):
-                        self._save_checkpoint(ckpt_path, idx + 1, equity_curve, vbroker, engine)
+                        self._save_checkpoint(ckpt_path, idx, t, equity_curve, vbroker, engine)
                         self.store.update_run(
                             run_id,
-                            checkpoint_utc=t,
-                            processed_events=idx + 1,
-                            current_utc=t,
+                            checkpoint_utc=t_sec,
+                            processed_events=idx,
+                            current_utc=t_sec,
                             closed_trades=closed_deals_now,
                             elapsed_seconds=round(elapsed_now, 3),
-                            events_per_second=round((idx - start_idx + 1) / max(0.001, time.perf_counter() - t0), 1),
+                            events_per_second=round((idx - start_idx) / max(0.001, time.perf_counter() - t0), 1),
                         )
                         if pause_req:
                             self.store.update_run(run_id, status="PAUSED", phase="PAUSADO")
                             return {
                                 "run_id": run_id,
                                 "status": "PAUSED",
-                                "processed_events": idx + 1,
-                                "total_events": total_events,
-                                "checkpoint_utc": t,
+                                "processed_events": idx,
+                                "total_events": max(total_events, idx),
+                                "checkpoint_utc": t_sec,
                             }
 
                     if (time.perf_counter() - last_ui_report) >= 0.4:
@@ -1086,23 +1153,24 @@ class BacktestRunner:
                         self.store.update_run(
                             run_id,
                             phase=phase,
-                            processed_events=idx + 1,
-                            current_utc=t,
+                            processed_events=idx,
+                            current_utc=t_sec,
                             closed_trades=closed_deals_now,
                             elapsed_seconds=round(elapsed_now, 3),
-                            events_per_second=round((idx - start_idx + 1) / max(0.001, last_ui_report - t0), 1),
+                            events_per_second=round((idx - start_idx) / max(0.001, last_ui_report - t0), 1),
                         )
                         if progress_cb:
                             progress_cb(
                                 {
                                     "run_id": run_id,
-                                    "processed_events": idx + 1,
-                                    "total_events": total_events,
-                                    "current_utc": t,
+                                    "processed_events": idx,
+                                    "total_events": max(total_events, idx),
+                                    "current_utc": t_sec,
                                     "closed_trades": closed_deals_now,
                                 }
                             )
 
+            total_events = max(total_events, idx)
             elapsed_total = elapsed_prior + (time.perf_counter() - t0)
             report = compute_backtest_report(
                 run_id=run_id,
@@ -1157,12 +1225,14 @@ class BacktestRunner:
     def _save_checkpoint(
         ckpt_path: Path,
         next_idx: int,
+        last_t_utc: float,
         equity_curve: list[dict[str, Any]],
         vbroker: VirtualBrokerGateway,
         engine: NanoLiquidityEngine,
     ) -> None:
         payload = {
             "next_idx": int(next_idx),
+            "last_t_utc": float(last_t_utc),
             "equity_curve": equity_curve,
             "vbroker_state": vbroker.export_state(),
             "engine_state": {
@@ -1211,14 +1281,27 @@ def load_backtest_report(store: BacktestStore, run_id: str) -> dict[str, Any]:
     if rp.exists():
         rep = json.loads(rp.read_text(encoding="utf-8"))
         rep["run_meta"] = row
+        ver = str(rep.get("engine_version") or (rep.get("summary") or {}).get("engine_version") or row.get("engine_version") or "1.0.0")
+        rep["engine_version"] = ver
+        if isinstance(rep.get("summary"), dict):
+            rep["summary"].setdefault("engine_version", ver)
+        if "excursion_audit" not in rep:
+            rep["excursion_audit"] = AccountingService.compute_excursion_audit(rep.get("trades") or [])
+        if "funnel" not in rep and dp.exists():
+            run_db_ro = Database(dp, read_only=True)
+            rep["funnel"] = AccountingService.compute_funnel_report(run_db_ro, engine_version=ver)
         return rep
-    # Si la corrida aún corre o fue pausada, devolver resumen parcial desde run.sqlite3
-    run_db = Database(dp)
+    # Si la corrida aún corre o fue pausada, devolver resumen parcial desde run.sqlite3 (solo lectura)
+    run_db = Database(dp, read_only=True)
     open_pos = run_db.query_all("SELECT * FROM positions WHERE status='OPEN' ORDER BY open_time_utc DESC")
     closed_pos = run_db.query_all("SELECT * FROM positions WHERE status='CLOSED' ORDER BY close_time_utc DESC")
+    ver = str(row.get("engine_version") or "1.0.0")
     return {
+        "engine_version": ver,
         "run_meta": row,
-        "summary": row.get("metrics") or {},
+        "summary": row.get("metrics") or {"engine_version": ver},
+        "excursion_audit": AccountingService.compute_excursion_audit(closed_pos),
+        "funnel": AccountingService.compute_funnel_report(run_db, engine_version=ver),
         "trades": closed_pos,
         "open_positions": open_pos,
         "equity_curve": [],
@@ -1242,7 +1325,7 @@ def get_backtest_trade_chart(
     if row is None:
         raise FileNotFoundError("Corrida no encontrada")
     _, dp = _resolve_run_files(store, row)
-    run_db = Database(dp)
+    run_db = Database(dp, read_only=True)
     trade = run_db.query_one("SELECT * FROM positions WHERE position_id=?", (int(position_id),))
     if trade is None:
         raise FileNotFoundError("Operación virtual no encontrada")
@@ -1326,6 +1409,19 @@ def get_backtest_trade_chart(
     risk_usd = float(trade.get("risk_usd") or 0.0)
     trade_enriched["planned_rr"] = float(trade.get("expected_rr") or trade.get("fill_rr") or 0.0)
     trade_enriched["effective_rr"] = round(float(trade.get("net_pnl") or 0.0) / risk_usd, 2) if risk_usd > 0 else 0.0
+    trade_enriched["engine_version"] = str(trade.get("engine_version") or (selected_setup or {}).get("engine_version") or row.get("engine_version") or "1.0.0")
+    try:
+        trade_enriched["milestone_times"] = json.loads(trade.get("milestone_times_json") or "{}")
+    except Exception:
+        trade_enriched["milestone_times"] = {}
+    try:
+        trade_enriched["sl_audit"] = json.loads(trade.get("sl_audit_json") or "{}")
+    except Exception:
+        trade_enriched["sl_audit"] = {}
+    m1_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='M1' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
+        (sym, open_utc),
+    )
 
     # Transparencia de anotaciones: distinguir lo registrado vs No disponible sin fabricar nada
     is_orb = (selected_setup or {}).get("engine_type") == "MOTOR_B_ORB" or str(trade["modality"]) == ModalityId.NASDAQ_OPENING_RANGE.value
@@ -1380,7 +1476,9 @@ def get_backtest_trade_chart(
         "levels": levels,
         "sessions": sessions,
         "pivots": pivots,
+        "m1_pivots": m1_pivots,
         "opening_ranges": ors,
+        "engine_version": trade_enriched["engine_version"],
         "setups": setups,
         "selected_setup": selected_setup,
         "transitions": transitions,
@@ -1418,13 +1516,21 @@ def export_backtest_data(store: BacktestStore, run_id: str, kind: str) -> tuple[
     elif kind == "monthly":
         rows = rep.get("monthly_breakdown") or []
         cols = ["month", "valid_days", "excluded_days", "days_ge_100_usd", "closed_count", "wins", "losses", "win_rate_pct", "profit_factor", "net_usd", "return_pct", "costs_usd", "max_drawdown_usd", "avg_daily_net_usd"]
-    elif kind in ("transitions", "signals"):
+    elif kind in ("transitions", "signals", "setups"):
         row = store.get_run(run_id)
         _, dp = _resolve_run_files(store, row)
-        run_db = Database(dp)
-        table = "setup_transitions" if kind == "transitions" else "signals"
-        rows = run_db.query_all(f"SELECT * FROM {table} ORDER BY 1 ASC")
+        run_db = Database(dp, read_only=True)
+        table = {"transitions": "setup_transitions", "signals": "signals", "setups": "setups"}[kind]
+        order_col = "id" if kind == "transitions" else "rowid"
+        rows = run_db.query_all(f"SELECT * FROM {table} ORDER BY {order_col} ASC")
         cols = list(rows[0].keys()) if rows else ["id"]
+    elif kind == "funnel":
+        row = store.get_run(run_id)
+        _, dp = _resolve_run_files(store, row)
+        run_db = Database(dp, read_only=True)
+        ver = str((row or {}).get("engine_version") or "1.0.0")
+        funnel_obj = AccountingService.compute_funnel_report(run_db, engine_version=ver)
+        return f"backtest_{run_id}_funnel.json", "application/json; charset=utf-8", json.dumps(funnel_obj, ensure_ascii=False, indent=2, default=str).encode("utf-8")
     else:
         raise ValueError(f"Tipo de exportación no soportado: {kind}")
 

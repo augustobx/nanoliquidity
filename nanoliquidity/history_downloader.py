@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 from .calendar_service import parse_calendar_events_faireconomy
 from .models import SymbolSpec
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
-from .time_utils import TIMEFRAME_SECONDS, TZ_NY, UTC, mt5_server_msc_to_utc_msc, mt5_server_ts_to_utc, utc_to_mt5_server_dt
+from .time_utils import TIMEFRAME_SECONDS, TZ_NY, UTC, mt5_server_msc_to_utc_msc, mt5_server_ts_to_utc, us_known_early_close_ny, us_observed_holiday, utc_to_mt5_server_dt
 
 
 BAR_CHUNK_DAYS: dict[str, int] = {
@@ -471,7 +471,7 @@ def _filter_monthly_files(files: list[Path], start_utc: int | None, end_utc: int
 
 
 def _detect_df_bar_gaps(open_times: Any, tf_sec: int) -> list[tuple[int, int, int, str]]:
-    """Detecta huecos intradía reales excluyendo fines de semana y mantenimiento diario 16:54-18:05 NY."""
+    """Detecta huecos intradía reales excluyendo fines de semana, mantenimiento diario 16:54-18:05 NY, cierres anticipados y feriados US."""
     if len(open_times) < 2:
         return []
     gaps: list[tuple[int, int, int, str]] = []
@@ -485,8 +485,17 @@ def _detect_df_bar_gaps(open_times: Any, tf_sec: int) -> list[tuple[int, int, in
         curr_ny = datetime.fromtimestamp(curr_t, tz=UTC).astimezone(TZ_NY)
         is_weekend = (prev_ny.weekday() == 4 and curr_ny.weekday() in (6, 0)) or diff >= 36 * 3600
         is_daily_break = 16 <= prev_ny.hour <= 17 and 17 <= curr_ny.hour <= 18 and diff <= 95 * 60
-        if not is_weekend and not is_daily_break:
-            gaps.append((prev_t + tf_sec, curr_t, diff, f"Hueco intradía {diff}s"))
+        ec_map = us_known_early_close_ny(prev_ny.date())
+        prev_mins = prev_ny.hour * 60 + prev_ny.minute
+        is_early_close = bool(ec_map) and prev_mins >= (12 * 60 + 45) and diff >= 7200
+        hol_prev = us_observed_holiday(prev_ny.date())
+        hol_curr = us_observed_holiday(curr_ny.date())
+        is_holiday_close = (
+            (hol_prev is not None and hol_prev != "FIN_DE_SEMANA" and diff >= 14400)
+            or (hol_curr is not None and hol_curr != "FIN_DE_SEMANA" and diff >= 14400)
+        )
+        if not is_weekend and not is_daily_break and not is_early_close and not is_holiday_close:
+            gaps.append((prev_t + tf_sec, curr_t, diff, f"Hueco intradía {diff}s (DATA_MISSING_GAP)"))
     return gaps
 
 

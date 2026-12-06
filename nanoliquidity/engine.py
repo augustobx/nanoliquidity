@@ -1,4 +1,4 @@
-"""Motor autónomo principal de NanoLiquidity V1.0."""
+"""Motor autónomo principal de NanoLiquidity V1.1."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from .db import Database
 from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS, resolve_effective_weekly_close
 from .liquidity import LiquidityLevel, classify_h1_structure, compute_sessions_and_liquidity, detect_pivots
 from .market_data import MarketDataService, SymbolFeedSnapshot
-from .models import CloseReason, LevelStatus, ModalityId, OperationalMode, SetupState, Side
+from .models import CloseReason, ENGINE_VERSION, LevelStatus, ModalityId, OperationalMode, RejectionCode, SetupState, Side
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
 from .risk import RiskBudgetManager, evaluate_trade_plan
 from .strategy_liquidity import LiquidityHunterEngine, check_h1_filter
@@ -144,8 +144,8 @@ class NanoLiquidityEngine:
         self.db.log_audit(
             "INFO",
             "ENGINE_START",
-            f"Motor NanoLiquidity V1.0 iniciado en modo {self.cfg['operational_mode']} (cuenta {acct.account_key})",
-            detail={"account": acct.account_key, "mode": self.cfg["operational_mode"]},
+            f"Motor NanoLiquidity V{ENGINE_VERSION} iniciado en modo {self.cfg['operational_mode']} (cuenta {acct.account_key})",
+            detail={"account": acct.account_key, "mode": self.cfg["operational_mode"], "engine_version": ENGINE_VERSION},
         )
 
     def _is_demo_orders_active(self) -> bool:
@@ -198,16 +198,19 @@ class NanoLiquidityEngine:
                 status=LevelStatus(str(r["status"])),
                 reached_at_utc=r["reached_at_utc"],
                 swept_at_utc=r["swept_at_utc"],
+                consumed_at_utc=r.get("consumed_at_utc"),
                 invalidated_at_utc=r["invalidated_at_utc"],
+                expired_at_utc=r.get("expired_at_utc"),
+                invalidation_reason=str(r.get("invalidation_reason") or ""),
                 merged_labels=json.loads(r["merged_labels_json"]),
                 associated_setups=json.loads(r["associated_setups_json"]),
             )
             self.persisted_levels[sym][lvl.level_id] = lvl
-            if lvl.status in (LevelStatus.SWEPT, LevelStatus.CONSUMED, LevelStatus.INVALIDATED):
+            if lvl.status in (LevelStatus.SWEPT, LevelStatus.CONSUMED, LevelStatus.INVALIDATED, LevelStatus.EXPIRED):
                 self.gold_engine.consumed_level_ids.add(lvl.level_id)
 
     def _discard_expired_persisted_setups(self, now_utc: int) -> None:
-        active_states = ("WAITING_LIQUIDITY_SWEEP", "SWEEP_DETECTED", "WAITING_RECLAIM", "RECLAIM_CONFIRMED", "WAITING_MSS", "MSS_CONFIRMED", "WAITING_RETEST", "RETEST_DETECTED", "WAITING_TRIGGER")
+        active_states = ("WAITING_LIQUIDITY_SWEEP", "SWEEP_DETECTED", "WAITING_RECLAIM", "RECLAIM_CONFIRMED", "WAITING_CONFIRMATION", "CONFIRMATION_DETECTED", "WAITING_MSS", "MSS_CONFIRMED", "WAITING_RETEST", "RETEST_DETECTED", "WAITING_TRIGGER")
         rows = self.db.query_all(
             f"SELECT setup_id, state, stage_deadline_utc FROM setups WHERE state IN ({','.join('?' for _ in active_states)})",
             active_states,
@@ -336,8 +339,15 @@ class NanoLiquidityEngine:
             else:
                 m15_snap = getattr(self, "_cached_m15_snap", None)
 
+            xau_spread_px = (xau_feed.quote.ask - xau_feed.quote.bid) if xau_feed.quote is not None else 0.0
             shared_signals, trs, h1_snap = self.gold_engine.process_closed_bars(
-                xau_m5, xau_m1, xau_h1, xau_levels, xau_feed.spec.trade_tick_size, now_ts
+                xau_m5,
+                xau_m1,
+                xau_h1,
+                xau_levels,
+                xau_feed.spec.trade_tick_size,
+                now_ts,
+                observed_spread_px=xau_spread_px,
             )
             if h1_changed:
                 self._persist_structure("XAUUSD", "H1", h1_snap)
@@ -401,8 +411,15 @@ class NanoLiquidityEngine:
                 self._persist_pivots("NAS100", "M15", detect_pivots(nas_m15, 2, 2, now_ts)[-20:])
                 self._last_persisted_bar[("NAS100", "M15")] = nas_m15_close
 
+            nas_spread_px = (nas_feed.quote.ask - nas_feed.quote.bid) if nas_feed.quote is not None else 0.0
             or_state, orb_signals, orb_trs = self.orb_engine.process_closed_bars(
-                nas_m5, nas_m1, nas_levels, nas_feed.spec.trade_tick_size, now_ts, holiday_titles
+                nas_m5,
+                nas_m1,
+                nas_levels,
+                nas_feed.spec.trade_tick_size,
+                now_ts,
+                holiday_titles,
+                observed_spread_px=nas_spread_px,
             )
             or_sig = f"{or_state.or_id}:{or_state.status}:{or_state.bar_count}"
             if or_sig != self._last_or_status_persisted:
@@ -522,14 +539,19 @@ class NanoLiquidityEngine:
             # Evaluar plan técnico/económico antes de registrar para saber si el ÚNICO rechazo fue H1
             plan = None
             block_reason = ""
+            block_code = ""
             if lock_reason:
                 block_reason = lock_reason
+                block_code = RejectionCode.EXECUTION_ERROR.value
             elif not xau_feed.feed_ok or xau_feed.quote is None:
                 block_reason = f"Feed no operable: {xau_feed.reason}"
+                block_code = RejectionCode.MARKET_CLOSED.value if not xau_feed.market_open else RejectionCode.FEED_STALE.value
             elif wc_block:
                 block_reason = wc_reason
+                block_code = RejectionCode.MARKET_CLOSED.value
             elif news_block.blocked:
                 block_reason = news_block.reason
+                block_code = RejectionCode.NEWS_BLOCKED.value
             else:
                 avail_ok, avail_usd, avail_msg = self.budget_mgr.max_available_for_new_trade(snap, mod_id, acct.equity)
                 plan = evaluate_trade_plan(
@@ -543,11 +565,14 @@ class NanoLiquidityEngine:
                     free_margin_usd=acct.margin_free,
                     risk_budget_for_trade_usd=avail_usd if avail_ok else float(self.cfg["risk"]["max_risk_per_trade_usd"]),
                     now_utc=now_ts,
+                    sl_audit=getattr(sig, "sl_audit", None),
                 )
                 if not avail_ok:
                     block_reason = avail_msg
+                    block_code = RejectionCode.RISK_BUDGET_EXHAUSTED.value
                 elif not plan.approved:
                     block_reason = plan.reason
+                    block_code = plan.rejection_code or RejectionCode.EXECUTION_ERROR.value
 
             if not h1_ok:
                 rejected_only_h1 = (block_reason == "" and plan is not None and plan.approved)
@@ -567,12 +592,16 @@ class NanoLiquidityEngine:
                     plan.reserved_risk_usd if plan else None,
                     sig.session_name,
                     {"h1_bias": sig.h1_snapshot.bias.value, "source_level_type": sig.source_level.level_type},
+                    rejection_code=RejectionCode.H1_DIRECTION_REJECTED.value,
+                    available_liquidity_rr=plan.available_liquidity_rr if plan else None,
+                    tp_method=plan.tp_method if plan else "FIXED_4R",
                 )
                 self.db.log_audit("INFO", "SIGNAL_REJECTED_H1", h1_reason, modality=mod_id, symbol="XAUUSD")
                 continue
 
             if block_reason or plan is None or not plan.approved:
                 final_reason = block_reason or (plan.reason if plan else "Validación fallida")
+                final_code = block_code or (plan.rejection_code if plan else RejectionCode.EXECUTION_ERROR.value)
                 self._record_signal(
                     sig.setup_id,
                     mod_id,
@@ -589,6 +618,9 @@ class NanoLiquidityEngine:
                     plan.reserved_risk_usd if plan else None,
                     sig.session_name,
                     {"h1_bias": sig.h1_snapshot.bias.value, "source_level_type": sig.source_level.level_type},
+                    rejection_code=final_code,
+                    available_liquidity_rr=plan.available_liquidity_rr if plan else None,
+                    tp_method=plan.tp_method if plan else "FIXED_4R",
                 )
                 self.db.log_audit("INFO", "SIGNAL_REJECTED", final_reason, modality=mod_id, symbol="XAUUSD")
                 continue
@@ -613,7 +645,11 @@ class NanoLiquidityEngine:
                     "h1_bias": sig.h1_snapshot.bias.value,
                     "source_level_type": sig.source_level.level_type,
                     "target_level_type": plan.target_level.level_type if plan.target_level else "",
+                    "available_liquidity_rr": plan.available_liquidity_rr,
                 },
+                rejection_code="",
+                available_liquidity_rr=plan.available_liquidity_rr,
+                tp_method=plan.tp_method,
             )
 
             if effective_paused:
@@ -637,11 +673,16 @@ class NanoLiquidityEngine:
                 "source_level_price": sig.source_level.price,
                 "target_level_type": plan.target_level.level_type if plan.target_level else "",
                 "target_level_price": plan.target_level.price if plan.target_level else None,
+                "available_liquidity_rr": plan.available_liquidity_rr,
+                "tp_method": plan.tp_method,
+                "cross_kind": getattr(sig, "cross_kind", "NORMAL_CROSS"),
                 "sweep_bar_time": sig.sweep_bar.open_time,
                 "reclaim_bar_time": sig.reclaim_bar.open_time,
                 "mss_level": sig.mss_level,
                 "mss_bar_time": sig.mss_bar.open_time,
                 "trigger_bar_time": sig.trigger_bar.open_time,
+                "signal_time_msc": int(sig.trigger_bar.close_time) * 1000,
+                "sl_audit": getattr(sig, "sl_audit", {}),
             }
             self.execution.execute_trade_plan(
                 modality=mod_id,
@@ -678,15 +719,20 @@ class NanoLiquidityEngine:
         avail_ok, avail_usd, avail_msg = self.budget_mgr.max_available_for_new_trade(snap, mod_id, acct.equity)
 
         block_reason = ""
+        block_code = ""
         plan = None
         if lock_reason:
             block_reason = lock_reason
+            block_code = RejectionCode.EXECUTION_ERROR.value
         elif not nas_feed.feed_ok or nas_feed.quote is None:
             block_reason = f"Feed no operable: {nas_feed.reason}"
+            block_code = RejectionCode.MARKET_CLOSED.value if not nas_feed.market_open else RejectionCode.FEED_STALE.value
         elif wc_block:
             block_reason = wc_reason
+            block_code = RejectionCode.MARKET_CLOSED.value
         elif news_block.blocked:
             block_reason = news_block.reason
+            block_code = RejectionCode.NEWS_BLOCKED.value
         else:
             plan = evaluate_trade_plan(
                 gw=self.gw,
@@ -699,14 +745,18 @@ class NanoLiquidityEngine:
                 free_margin_usd=acct.margin_free,
                 risk_budget_for_trade_usd=avail_usd if avail_ok else float(self.cfg["risk"]["max_risk_per_trade_usd"]),
                 now_utc=now_ts,
+                sl_audit=getattr(sig, "sl_audit", None),
             )
             if not avail_ok:
                 block_reason = avail_msg
+                block_code = RejectionCode.RISK_BUDGET_EXHAUSTED.value
             elif not plan.approved:
                 block_reason = plan.reason
+                block_code = plan.rejection_code or RejectionCode.EXECUTION_ERROR.value
 
         if block_reason or plan is None or not plan.approved:
             final_reason = block_reason or (plan.reason if plan else "Validación ORB fallida")
+            final_code = block_code or (plan.rejection_code if plan else RejectionCode.EXECUTION_ERROR.value)
             self._record_signal(
                 sig.setup_id,
                 mod_id,
@@ -723,6 +773,9 @@ class NanoLiquidityEngine:
                 plan.reserved_risk_usd if plan else None,
                 sig.session_name,
                 {"or_high": sig.or_high, "or_low": sig.or_low, "source_level_type": "ORB"},
+                rejection_code=final_code,
+                available_liquidity_rr=plan.available_liquidity_rr if plan else None,
+                tp_method=plan.tp_method if plan else "FIXED_4R",
             )
             self.db.log_audit("INFO", "SIGNAL_REJECTED", final_reason, modality=mod_id, symbol="NAS100")
             return
@@ -742,7 +795,15 @@ class NanoLiquidityEngine:
             plan.expected_rr,
             plan.reserved_risk_usd,
             sig.session_name,
-            {"or_high": sig.or_high, "or_low": sig.or_low, "source_level_type": plan.target_level.level_type if plan.target_level else "ORB"},
+            {
+                "or_high": sig.or_high,
+                "or_low": sig.or_low,
+                "source_level_type": plan.target_level.level_type if plan.target_level else "ORB",
+                "available_liquidity_rr": plan.available_liquidity_rr,
+            },
+            rejection_code="",
+            available_liquidity_rr=plan.available_liquidity_rr,
+            tp_method=plan.tp_method,
         )
 
         if effective_paused or not self._is_demo_orders_active():
@@ -760,6 +821,10 @@ class NanoLiquidityEngine:
             "source_level_type": "ORB",
             "target_level_type": plan.target_level.level_type if plan.target_level else "",
             "target_level_price": plan.target_level.price if plan.target_level else None,
+            "available_liquidity_rr": plan.available_liquidity_rr,
+            "tp_method": plan.tp_method,
+            "signal_time_msc": int(sig.trigger_bar.close_time) * 1000,
+            "sl_audit": getattr(sig, "sl_audit", {}),
         }
         self.execution.execute_trade_plan(
             modality=mod_id,
@@ -791,6 +856,9 @@ class NanoLiquidityEngine:
         session_name: str,
         payload: dict[str, Any],
         now_ts: int | None = None,
+        rejection_code: str = "",
+        available_liquidity_rr: float | None = None,
+        tp_method: str = "FIXED_4R",
     ) -> None:
         ts_val = datetime.fromtimestamp(now_ts, tz=UTC).isoformat() if now_ts is not None else self.clock.iso_now()
         with self.db.transaction(immediate=True) as conn:
@@ -799,8 +867,9 @@ class NanoLiquidityEngine:
                 INSERT INTO signals(
                     signal_id, ts_utc, setup_id, modality, symbol, direction, accepted,
                     decision_reason, rejected_only_by_h1, shared_key, entry_est, sl_price,
-                    tp_price, expected_rr, risk_usd, session_name, payload_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tp_price, expected_rr, risk_usd, session_name, payload_json,
+                    rejection_code, tp_method, available_liquidity_rr, engine_version
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"SIG-{uuid.uuid4().hex[:12]}",
@@ -820,6 +889,10 @@ class NanoLiquidityEngine:
                     risk_usd,
                     session_name,
                     json.dumps(payload, ensure_ascii=False, default=str),
+                    rejection_code,
+                    tp_method,
+                    available_liquidity_rr,
+                    ENGINE_VERSION,
                 ),
             )
 
@@ -860,9 +933,9 @@ class NanoLiquidityEngine:
                     INSERT OR REPLACE INTO liquidity_levels(
                         level_id, symbol, level_type, direction_side, price, formed_at_utc,
                         available_from_utc, origin_session, operational_date, status,
-                        reached_at_utc, swept_at_utc, invalidated_at_utc,
-                        merged_labels_json, associated_setups_json
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reached_at_utc, swept_at_utc, consumed_at_utc, invalidated_at_utc, expired_at_utc,
+                        invalidation_reason, merged_labels_json, associated_setups_json
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lvl.level_id,
@@ -877,7 +950,10 @@ class NanoLiquidityEngine:
                         lvl.status.value,
                         lvl.reached_at_utc,
                         lvl.swept_at_utc,
+                        lvl.consumed_at_utc,
                         lvl.invalidated_at_utc,
+                        lvl.expired_at_utc,
+                        lvl.invalidation_reason,
                         json.dumps(lvl.merged_labels or [lvl.level_type], ensure_ascii=False),
                         json.dumps(lvl.associated_setups, ensure_ascii=False),
                     ),
@@ -951,8 +1027,9 @@ class NanoLiquidityEngine:
                         source_level_id, source_level_price, source_level_type,
                         sweep_bar_time, sweep_extreme, reclaim_bar_time, mss_level, mss_bar_time,
                         retest_bar_time, trigger_bar_time, sl_price, reason,
-                        stage_deadline_utc, shared_key, created_utc, updated_utc
-                    ) VALUES(?, 'SHARED_GOLD_LIQUIDITY', ?, 'MOTOR_A_LIQUIDITY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        stage_deadline_utc, shared_key, created_utc, updated_utc,
+                        rejection_code, setup_family, sl_justification_json, engine_version
+                    ) VALUES(?, 'SHARED_GOLD_LIQUIDITY', ?, 'MOTOR_A_LIQUIDITY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'GOLD_LIQUIDITY_SWEEP', ?, ?)
                     """,
                     (
                         s.setup_id,
@@ -971,18 +1048,21 @@ class NanoLiquidityEngine:
                         s.trigger_bar.open_time if s.trigger_bar else None,
                         s.sl_price,
                         s.human_status,
-                        s.retest_deadline_utc or s.mss_deadline_bar_time or s.reclaim_deadline_bar_time,
+                        s.confirmation_deadline_utc or s.retest_deadline_utc or s.mss_deadline_bar_time or s.reclaim_deadline_bar_time,
                         s.shared_key,
                         s.created_utc,
                         s.updated_utc,
+                        getattr(s, "rejection_code", ""),
+                        json.dumps(getattr(s, "sl_audit", {}) or {}, ensure_ascii=False, default=str),
+                        ENGINE_VERSION,
                     ),
                 )
             for t in transitions:
                 conn.execute(
                     """
                     INSERT INTO setup_transitions(
-                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json, rejection_code
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         t.ts_utc,
@@ -995,6 +1075,7 @@ class NanoLiquidityEngine:
                         json.dumps(t.candles),
                         json.dumps(t.prices),
                         json.dumps(t.decision_data),
+                        getattr(t, "rejection_code", ""),
                     ),
                 )
 
@@ -1007,8 +1088,9 @@ class NanoLiquidityEngine:
                         setup_id, modality, symbol, engine_type, direction, state,
                         source_level_price, source_level_type, mss_level, mss_bar_time,
                         trigger_bar_time, sl_price, reason, stage_deadline_utc,
-                        shared_key, created_utc, updated_utc
-                    ) VALUES(?, 'NASDAQ_OPENING_RANGE', ?, 'MOTOR_B_ORB', ?, ?, ?, 'OPENING_RANGE', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        shared_key, created_utc, updated_utc,
+                        rejection_code, setup_family, retest_start_time, structural_pivot_price, sl_justification_json, engine_version
+                    ) VALUES(?, 'NASDAQ_OPENING_RANGE', ?, 'MOTOR_B_ORB', ?, ?, ?, 'OPENING_RANGE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NASDAQ_OPENING_RANGE', ?, ?, ?, ?)
                     """,
                     (
                         s.setup_id,
@@ -1025,14 +1107,19 @@ class NanoLiquidityEngine:
                         s.shared_key,
                         s.created_utc,
                         s.updated_utc,
+                        getattr(s, "rejection_code", ""),
+                        getattr(s, "retest_start_utc", None),
+                        getattr(s, "structural_pivot_used", None),
+                        json.dumps(getattr(s, "sl_audit", {}) or {}, ensure_ascii=False, default=str),
+                        ENGINE_VERSION,
                     ),
                 )
             for t in transitions:
                 conn.execute(
                     """
                     INSERT INTO setup_transitions(
-                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json, rejection_code
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         t.ts_utc,
@@ -1045,6 +1132,7 @@ class NanoLiquidityEngine:
                         json.dumps(t.candles),
                         json.dumps(t.prices),
                         json.dumps(t.decision_data),
+                        getattr(t, "rejection_code", ""),
                     ),
                 )
 

@@ -15,6 +15,63 @@ from .models import (
     Pivot,
     StructureBias,
 )
+
+
+@dataclass
+class SweepEvidence:
+    is_cross: bool
+    cross_kind: str  # NORMAL_CROSS | GAP_THROUGH | TOUCH_ONLY | ALREADY_BEYOND | NO_CROSS | INSUFFICIENT_DATA
+    extreme: float
+    reason: str
+
+
+def evaluate_causal_sweep(
+    level: LiquidityLevel,
+    m5: Bar,
+    prev_m5: Bar | None,
+    tick_size: float,
+) -> SweepEvidence:
+    """Valida causalmente si una vela M5 barre un nivel de liquidez desde el lado válido previo."""
+    if level.available_from_utc > m5.open_time:
+        return SweepEvidence(False, "NO_CROSS", m5.close, "Nivel aún no disponible en esta vela")
+    if prev_m5 is None:
+        return SweepEvidence(False, "INSUFFICIENT_DATA", m5.close, "Sin vela previa para verificar lado causal")
+
+    if level.direction_side == "LOW":
+        penetrated = m5.low <= level.price - tick_size + 1e-12
+        touched_exact = m5.low <= level.price + 1e-12
+        prev_was_valid_side = prev_m5.low > level.price - tick_size + 1e-12 or prev_m5.close >= level.price - 1e-12
+        if not penetrated:
+            if touched_exact:
+                return SweepEvidence(False, "TOUCH_ONLY", m5.low, "Toque exacto al nivel sin penetración mínima de 1 tick")
+            return SweepEvidence(False, "NO_CROSS", m5.low, "El precio no alcanzó el nivel")
+        if not prev_was_valid_side:
+            return SweepEvidence(
+                False,
+                "ALREADY_BEYOND",
+                m5.low,
+                f"Precio ya estaba más allá del nivel {level.price} en vela previa (low={prev_m5.low}, close={prev_m5.close})",
+            )
+        cross_kind = "GAP_THROUGH" if m5.open < level.price - tick_size + 1e-12 else "NORMAL_CROSS"
+        return SweepEvidence(True, cross_kind, m5.low, f"Cruce causal {cross_kind} debajo de {level.price}")
+
+    # HIGH
+    penetrated = m5.high >= level.price + tick_size - 1e-12
+    touched_exact = m5.high >= level.price - 1e-12
+    prev_was_valid_side = prev_m5.high < level.price + tick_size - 1e-12 or prev_m5.close <= level.price + 1e-12
+    if not penetrated:
+        if touched_exact:
+            return SweepEvidence(False, "TOUCH_ONLY", m5.high, "Toque exacto al nivel sin penetración mínima de 1 tick")
+        return SweepEvidence(False, "NO_CROSS", m5.high, "El precio no alcanzó el nivel")
+    if not prev_was_valid_side:
+        return SweepEvidence(
+            False,
+            "ALREADY_BEYOND",
+            m5.high,
+            f"Precio ya estaba más allá del nivel {level.price} en vela previa (high={prev_m5.high}, close={prev_m5.close})",
+        )
+    cross_kind = "GAP_THROUGH" if m5.open > level.price + tick_size - 1e-12 else "NORMAL_CROSS"
+    return SweepEvidence(True, cross_kind, m5.high, f"Cruce causal {cross_kind} encima de {level.price}")
 from .time_utils import (
     TZ_LONDON,
     TZ_NY,
@@ -376,7 +433,21 @@ def consolidate_levels_within_ticks(
                 for lbl in lvl.merged_labels or [lvl.level_type]:
                     if lbl not in matched.merged_labels:
                         matched.merged_labels.append(lbl)
-                # Si alguno ya estaba consumido, conservar estado más restrictivo si corresponde, sino mantener disponible
-                if lvl.status == LevelStatus.CONSUMED or matched.status == LevelStatus.CONSUMED:
-                    matched.status = LevelStatus.CONSUMED
+                # Conservar el estado más restrictivo del ciclo de vida del nivel
+                priority = {
+                    LevelStatus.INVALIDATED: 5,
+                    LevelStatus.CONSUMED: 4,
+                    LevelStatus.EXPIRED: 3,
+                    LevelStatus.SWEPT: 2,
+                    LevelStatus.TOUCHED: 1,
+                    LevelStatus.REACHED: 1,
+                    LevelStatus.AVAILABLE: 0,
+                    LevelStatus.FORMING: -1,
+                }
+                if priority.get(lvl.status, 0) > priority.get(matched.status, 0):
+                    matched.status = lvl.status
+                    matched.swept_at_utc = lvl.swept_at_utc or matched.swept_at_utc
+                    matched.consumed_at_utc = lvl.consumed_at_utc or matched.consumed_at_utc
+                    matched.invalidated_at_utc = lvl.invalidated_at_utc or matched.invalidated_at_utc
+                    matched.expired_at_utc = lvl.expired_at_utc or matched.expired_at_utc
     return result

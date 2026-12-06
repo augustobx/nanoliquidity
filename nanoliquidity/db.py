@@ -374,18 +374,21 @@ MIGRATIONS: list[tuple[int, str]] = [
 class Database:
     """Administrador SQLite WAL seguro para acceso concurrente entre motor y dashboard."""
 
-    def __init__(self, db_path: str | Path, clock: Clock | None = None, keep_open: bool | None = None) -> None:
+    def __init__(self, db_path: str | Path, clock: Clock | None = None, keep_open: bool | None = None, read_only: bool = False) -> None:
         self.path = Path(db_path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock: Clock = clock or RealClock()
         self._lock = threading.RLock()
         self._dedupe_cache: dict[tuple[str, str, str, str], str] = {}
-        self._keep_open = bool(getattr(self.clock, "is_virtual", False)) if keep_open is None else bool(keep_open)
+        self._keep_open = False if self.read_only else (bool(getattr(self.clock, "is_virtual", False)) if keep_open is None else bool(keep_open))
         self._shared_conn: sqlite3.Connection | None = None
-        self.migrate()
+        if not self.read_only:
+            self.migrate()
 
     def _raw_connect(self, read_only: bool = False) -> sqlite3.Connection:
-        if read_only:
+        if read_only or self.read_only:
             conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
         else:
             conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
@@ -435,6 +438,13 @@ class Database:
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:
+            if self.read_only:
+                conn = self._raw_connect(read_only=True)
+                try:
+                    rows = conn.execute(sql, params).fetchall()
+                    return [dict(r) for r in rows]
+                finally:
+                    conn.close()
             conn, should_close = self._get_rw_conn()
             try:
                 rows = conn.execute(sql, params).fetchall()
@@ -445,6 +455,13 @@ class Database:
 
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         with self._lock:
+            if self.read_only:
+                conn = self._raw_connect(read_only=True)
+                try:
+                    row = conn.execute(sql, params).fetchone()
+                    return dict(row) if row is not None else None
+                finally:
+                    conn.close()
             conn, should_close = self._get_rw_conn()
             try:
                 row = conn.execute(sql, params).fetchone()
@@ -476,6 +493,8 @@ class Database:
                         (version, now_iso),
                     )
 
+                self._apply_v2_columns(conn, applied, now_iso)
+
                 row = conn.execute("SELECT id FROM engine_state WHERE id=1").fetchone()
                 if row is None:
                     conn.execute(
@@ -488,6 +507,72 @@ class Database:
                     )
             finally:
                 conn.close()
+
+    @staticmethod
+    def _apply_v2_columns(conn: sqlite3.Connection, applied: set[int], now_iso: str) -> None:
+        v2_specs: dict[str, list[tuple[str, str]]] = {
+            "liquidity_levels": [
+                ("consumed_at_utc", "INTEGER"),
+                ("expired_at_utc", "INTEGER"),
+                ("invalidation_reason", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "setups": [
+                ("rejection_code", "TEXT NOT NULL DEFAULT ''"),
+                ("setup_family", "TEXT NOT NULL DEFAULT ''"),
+                ("retest_start_time", "INTEGER"),
+                ("structural_pivot_price", "REAL"),
+                ("sl_justification_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("engine_version", "TEXT NOT NULL DEFAULT '1.1.0'"),
+            ],
+            "setup_transitions": [
+                ("rejection_code", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "signals": [
+                ("rejection_code", "TEXT NOT NULL DEFAULT ''"),
+                ("tp_method", "TEXT NOT NULL DEFAULT 'FIXED_4R'"),
+                ("available_liquidity_rr", "REAL"),
+                ("engine_version", "TEXT NOT NULL DEFAULT '1.1.0'"),
+            ],
+            "execution_attempts": [
+                ("signal_time_msc", "INTEGER"),
+                ("request_time_msc", "INTEGER"),
+                ("broker_arrival_time_msc", "INTEGER"),
+                ("fill_time_msc", "INTEGER"),
+                ("rejection_code", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "positions": [
+                ("signal_time_msc", "INTEGER"),
+                ("request_time_msc", "INTEGER"),
+                ("broker_arrival_time_msc", "INTEGER"),
+                ("fill_time_msc", "INTEGER"),
+                ("sl_tp_active_from_msc", "INTEGER"),
+                ("close_time_msc", "INTEGER"),
+                ("mfe_price", "REAL"),
+                ("mae_price", "REAL"),
+                ("mfe_ts_utc", "REAL"),
+                ("mae_ts_utc", "REAL"),
+                ("milestone_times_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("excursion_coverage", "TEXT NOT NULL DEFAULT 'SIN_MUESTRAS'"),
+                ("time_to_tp_seconds", "REAL"),
+                ("time_to_sl_seconds", "REAL"),
+                ("closed_under_60s", "INTEGER NOT NULL DEFAULT 0"),
+                ("sl_audit_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("post_fill_adjusted", "INTEGER NOT NULL DEFAULT 0"),
+                ("engine_version", "TEXT NOT NULL DEFAULT '1.1.0'"),
+            ],
+        }
+        for tbl, cols in v2_specs.items():
+            existing_cols = {
+                str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            }
+            for col_name, col_def in cols:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+        if 2 not in applied:
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_utc) VALUES(2, ?)",
+                (now_iso,),
+            )
 
     def log_audit(
         self,

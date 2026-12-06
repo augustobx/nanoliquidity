@@ -14,6 +14,9 @@ class OperationalMode(str, Enum):
     BACKTEST = "BACKTEST"
 
 
+ENGINE_VERSION = "1.1.0"
+
+
 class ModalityId(str, Enum):
     GOLD_LIQUIDITY_TREND = "GOLD_LIQUIDITY_TREND"
     GOLD_LIQUIDITY_FREE = "GOLD_LIQUIDITY_FREE"
@@ -35,10 +38,36 @@ class StructureBias(str, Enum):
 class LevelStatus(str, Enum):
     FORMING = "FORMING"
     AVAILABLE = "AVAILABLE"
+    TOUCHED = "TOUCHED"
     REACHED = "REACHED"
     SWEPT = "SWEPT"
     CONSUMED = "CONSUMED"
     INVALIDATED = "INVALIDATED"
+    EXPIRED = "EXPIRED"
+
+
+class RejectionCode(str, Enum):
+    INVALID_LIQUIDITY_LEVEL = "INVALID_LIQUIDITY_LEVEL"
+    ALREADY_CONSUMED = "ALREADY_CONSUMED"
+    CROSS_NOT_CONFIRMED = "CROSS_NOT_CONFIRMED"
+    SWEEP_NOT_CONFIRMED = "SWEEP_NOT_CONFIRMED"
+    RECLAIM_TIMEOUT = "RECLAIM_TIMEOUT"
+    STRUCTURE_NOT_AVAILABLE = "STRUCTURE_NOT_AVAILABLE"
+    STRUCTURE_NOT_CONFIRMED = "STRUCTURE_NOT_CONFIRMED"
+    CONFIRMATION_TIMEOUT = "CONFIRMATION_TIMEOUT"
+    SWEEP_EXTREME_INVALIDATED = "SWEEP_EXTREME_INVALIDATED"
+    H1_DIRECTION_REJECTED = "H1_DIRECTION_REJECTED"
+    NO_VALID_TARGET = "NO_VALID_TARGET"
+    INSUFFICIENT_TARGET_SPACE = "INSUFFICIENT_TARGET_SPACE"
+    RR_BELOW_4 = "RR_BELOW_4"
+    SPREAD_TOO_HIGH = "SPREAD_TOO_HIGH"
+    MINIMUM_VOLUME_EXCEEDS_RISK = "MINIMUM_VOLUME_EXCEEDS_RISK"
+    NEWS_BLOCKED = "NEWS_BLOCKED"
+    RISK_BUDGET_EXHAUSTED = "RISK_BUDGET_EXHAUSTED"
+    MARKET_CLOSED = "MARKET_CLOSED"
+    FEED_STALE = "FEED_STALE"
+    DATA_INCOMPLETE = "DATA_INCOMPLETE"
+    EXECUTION_ERROR = "EXECUTION_ERROR"
 
 
 class SetupState(str, Enum):
@@ -50,6 +79,8 @@ class SetupState(str, Enum):
     SWEEP_DETECTED = "SWEEP_DETECTED"
     WAITING_RECLAIM = "WAITING_RECLAIM"
     RECLAIM_CONFIRMED = "RECLAIM_CONFIRMED"
+    WAITING_CONFIRMATION = "WAITING_CONFIRMATION"
+    CONFIRMATION_DETECTED = "CONFIRMATION_DETECTED"
     WAITING_MSS = "WAITING_MSS"
     MSS_CONFIRMED = "MSS_CONFIRMED"
     WAITING_RETEST = "WAITING_RETEST"
@@ -152,7 +183,10 @@ class LiquidityLevel:
     status: LevelStatus = LevelStatus.AVAILABLE
     reached_at_utc: int | None = None
     swept_at_utc: int | None = None
+    consumed_at_utc: int | None = None
     invalidated_at_utc: int | None = None
+    expired_at_utc: int | None = None
+    invalidation_reason: str = ""
     merged_labels: list[str] = field(default_factory=list)
     associated_setups: list[str] = field(default_factory=list)
 
@@ -170,7 +204,10 @@ class LiquidityLevel:
             "status": self.status.value,
             "reached_at_utc": self.reached_at_utc,
             "swept_at_utc": self.swept_at_utc,
+            "consumed_at_utc": self.consumed_at_utc,
             "invalidated_at_utc": self.invalidated_at_utc,
+            "expired_at_utc": self.expired_at_utc,
+            "invalidation_reason": self.invalidation_reason,
             "merged_labels": list(self.merged_labels) if self.merged_labels else [self.level_type],
             "associated_setups": list(self.associated_setups),
         }

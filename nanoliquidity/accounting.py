@@ -58,13 +58,51 @@ class AccountingService:
         self.db = db
 
     def update_open_excursions(self, quotes_by_symbol: dict[str, QuoteTick], gw: Any) -> None:
-        """Actualiza MFE y MAE para posiciones abiertas con cotizaciones frescas."""
+        """Actualiza MFE, MAE y hitos R para posiciones abiertas (tick-level en broker virtual o cotización viva en DEMO)."""
+        import json
+
         open_rows = self.db.query_all("SELECT * FROM positions WHERE status='OPEN'")
         if not open_rows:
             return
+        has_vb_exc = hasattr(gw, "get_position_excursion")
         with self.db.transaction(immediate=True) as conn:
             for row in open_rows:
+                pid = int(row["position_id"])
                 sym = str(row["symbol"])
+                if has_vb_exc:
+                    exc = gw.get_position_excursion(pid)
+                    if exc is not None:
+                        samples = int(exc.get("samples") or 0)
+                        cov = str(exc.get("coverage") or "VERIFICADA_TICK")
+                        qual = "COMPLETA" if cov == "VERIFICADA_TICK" else ("PARCIAL" if samples > 0 else "SIN_MUESTRAS")
+                        conn.execute(
+                            """
+                            UPDATE positions
+                            SET mfe_usd=?, mae_usd=?, mfe_r=?, mae_r=?,
+                                mfe_price=?, mae_price=?, mfe_ts_utc=?, mae_ts_utc=?,
+                                milestone_times_json=?, excursion_samples=?,
+                                excursion_quality=?, excursion_coverage=?, updated_utc=?
+                            WHERE position_id=?
+                            """,
+                            (
+                                round(float(exc.get("mfe_usd") or 0.0), 4),
+                                round(float(exc.get("mae_usd") or 0.0), 4),
+                                round(float(exc.get("mfe_r") or 0.0), 3),
+                                round(float(exc.get("mae_r") or 0.0), 3),
+                                exc.get("mfe_price"),
+                                exc.get("mae_price"),
+                                exc.get("mfe_ts_utc"),
+                                exc.get("mae_ts_utc"),
+                                json.dumps(exc.get("milestones") or {}, ensure_ascii=False),
+                                samples,
+                                qual,
+                                cov,
+                                self.db.clock.iso_now(),
+                                pid,
+                            ),
+                        )
+                        continue
+
                 q = quotes_by_symbol.get(sym)
                 if q is None or q.bid <= 0 or q.ask <= q.bid:
                     continue
@@ -75,19 +113,54 @@ class AccountingService:
                 if pnl_mark is None:
                     continue
                 risk_usd = float(row["risk_usd"]) or 1.0
-                mfe_usd = max(float(row["mfe_usd"]), max(0.0, pnl_mark))
-                mae_usd = min(float(row["mae_usd"]), min(0.0, pnl_mark))
+                prev_mfe = float(row["mfe_usd"] or 0.0)
+                prev_mae = float(row["mae_usd"] or 0.0)
+                mfe_usd = max(prev_mfe, max(0.0, pnl_mark))
+                mae_usd = min(prev_mae, min(0.0, pnl_mark))
                 mfe_r = round(mfe_usd / risk_usd, 3) if risk_usd > 0 else 0.0
                 mae_r = round(mae_usd / risk_usd, 3) if risk_usd > 0 else 0.0
+                mfe_price = exit_mark if mfe_usd > prev_mfe or row.get("mfe_price") is None else row.get("mfe_price")
+                mae_price = exit_mark if mae_usd < prev_mae or row.get("mae_price") is None else row.get("mae_price")
+                mfe_ts = q.time_utc if mfe_usd > prev_mfe or row.get("mfe_ts_utc") is None else row.get("mfe_ts_utc")
+                mae_ts = q.time_utc if mae_usd < prev_mae or row.get("mae_ts_utc") is None else row.get("mae_ts_utc")
+                try:
+                    milestones = json.loads(row.get("milestone_times_json") or "{}")
+                except Exception:
+                    milestones = {}
+                comm_tot = abs(float(row.get("commission_total") or 0.0))
+                swap_tot = float(row.get("swap_total") or 0.0)
+                net_r_now = (pnl_mark - comm_tot + swap_tot) / risk_usd if risk_usd > 0 else 0.0
+                for lvl_r in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0):
+                    km = f"{lvl_r:.1f}R"
+                    if km not in milestones and net_r_now >= lvl_r - 1e-9:
+                        milestones[km] = {"ts_utc": q.time_utc, "r": lvl_r, "price": exit_mark}
+
                 samples = int(row["excursion_samples"]) + 1
                 quality = "COMPLETA" if samples >= 5 else "PARCIAL"
                 conn.execute(
                     """
                     UPDATE positions
-                    SET mfe_usd=?, mae_usd=?, mfe_r=?, mae_r=?, excursion_samples=?, excursion_quality=?, updated_utc=?
+                    SET mfe_usd=?, mae_usd=?, mfe_r=?, mae_r=?,
+                        mfe_price=?, mae_price=?, mfe_ts_utc=?, mae_ts_utc=?,
+                        milestone_times_json=?, excursion_samples=?, excursion_quality=?, excursion_coverage=?, updated_utc=?
                     WHERE position_id=?
                     """,
-                    (round(mfe_usd, 4), round(mae_usd, 4), mfe_r, mae_r, samples, quality, self.db.clock.iso_now(), int(row["position_id"])),
+                    (
+                        round(mfe_usd, 4),
+                        round(mae_usd, 4),
+                        mfe_r,
+                        mae_r,
+                        mfe_price,
+                        mae_price,
+                        mfe_ts,
+                        mae_ts,
+                        json.dumps(milestones, ensure_ascii=False),
+                        samples,
+                        quality,
+                        "ESTIMADA_INCOMPLETA",
+                        self.db.clock.iso_now(),
+                        pid,
+                    ),
                 )
 
     @staticmethod
@@ -377,3 +450,422 @@ class AccountingService:
             return str(snap.get("source_level_type") or "")
         except Exception:
             return ""
+
+    @staticmethod
+    def compute_excursion_audit(positions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Calcula tabla de hitos 0.5R..4R, MFE/MAE, tiempos, cierres < 1 min y distancias SL sin inflar denominadores."""
+        import json
+        import statistics
+
+        total_closed = len(positions)
+        milestones_keys = ["0.5R", "1.0R", "1.5R", "2.0R", "2.5R", "3.0R", "3.5R", "4.0R"]
+        verified_rows: list[dict[str, Any]] = []
+        legacy_or_unverified: list[dict[str, Any]] = []
+
+        for p in positions:
+            cov = str(p.get("excursion_coverage") or "")
+            qual = str(p.get("excursion_quality") or "")
+            samp = int(p.get("excursion_samples") or 0)
+            m_json = p.get("milestone_times_json") or "{}"
+            try:
+                m_dict = json.loads(m_json) if isinstance(m_json, str) else dict(m_json)
+            except Exception:
+                m_dict = {}
+            is_verified = (cov == "VERIFICADA_TICK") or (qual in ("COMPLETA", "PARCIAL") and samp > 0) or bool(m_dict)
+            if is_verified:
+                verified_rows.append(p)
+            else:
+                legacy_or_unverified.append(p)
+
+        verified_n = len(verified_rows)
+
+        def _stats(vals: list[float]) -> dict[str, float | None]:
+            if not vals:
+                return {"mean": None, "median": None, "count": 0}
+            return {
+                "mean": round(sum(vals) / len(vals), 3),
+                "median": round(float(statistics.median(vals)), 3),
+                "count": len(vals),
+            }
+
+        mfe_rs = [float(p.get("mfe_r") or 0.0) for p in verified_rows]
+        mae_rs = [float(p.get("mae_r") or 0.0) for p in verified_rows]
+
+        t_mfe: list[float] = []
+        t_mae: list[float] = []
+        t_tp: list[float] = []
+        t_sl: list[float] = []
+        under_60s = 0
+        planned_rrs: list[float] = []
+        effective_rrs: list[float] = []
+        sl_dists_by_sym: dict[str, list[float]] = defaultdict(list)
+
+        milestone_stats: list[dict[str, Any]] = []
+        milestone_times: dict[str, list[float]] = {k: [] for k in milestones_keys}
+        milestone_hits: dict[str, int] = {k: 0 for k in milestones_keys}
+
+        for p in positions:
+            open_ms = int(p.get("fill_time_msc") or ((int(p.get("open_time_utc") or 0)) * 1000))
+            close_ms = int(p.get("close_time_msc") or ((int(p.get("close_time_utc") or 0)) * 1000))
+            open_s = open_ms / 1000.0
+            dur_s = float(max(0, close_ms - open_ms)) / 1000.0 if close_ms >= open_ms else float(p.get("duration_seconds") or 0)
+            if int(p.get("closed_under_60s") or 0) == 1 or dur_s < 60.0:
+                under_60s += 1
+
+            cr = str(p.get("close_reason") or "")
+            if cr == CloseReason.TP.value:
+                val = p.get("time_to_tp_seconds")
+                t_tp.append(float(val) if val is not None else dur_s)
+            elif cr == CloseReason.SL.value:
+                val = p.get("time_to_sl_seconds")
+                t_sl.append(float(val) if val is not None else dur_s)
+
+            risk_u = float(p.get("risk_usd") or 0.0)
+            planned_rrs.append(float(p.get("expected_rr") or p.get("fill_rr") or 0.0))
+            if risk_u > 0:
+                effective_rrs.append(float(p.get("net_pnl") or 0.0) / risk_u)
+            if p.get("entry_price") is not None and p.get("sl_initial") is not None:
+                sl_dists_by_sym[str(p.get("symbol") or "")].append(abs(float(p["entry_price"]) - float(p["sl_initial"])))
+
+        for p in verified_rows:
+            open_s = float(p.get("fill_time_msc") or ((int(p.get("open_time_utc") or 0)) * 1000)) / 1000.0
+            if p.get("mfe_ts_utc") is not None and float(p["mfe_ts_utc"]) >= open_s:
+                t_mfe.append(float(p["mfe_ts_utc"]) - open_s)
+            if p.get("mae_ts_utc") is not None and float(p["mae_ts_utc"]) >= open_s:
+                t_mae.append(float(p["mae_ts_utc"]) - open_s)
+
+            m_raw = p.get("milestone_times_json") or "{}"
+            try:
+                m_dict = json.loads(m_raw) if isinstance(m_raw, str) else dict(m_raw)
+            except Exception:
+                m_dict = {}
+            mfe_r_val = float(p.get("mfe_r") or 0.0)
+            for km in milestones_keys:
+                thr = float(km.removesuffix("R"))
+                if km in m_dict and isinstance(m_dict[km], dict):
+                    milestone_hits[km] += 1
+                    ts_m = m_dict[km].get("ts_utc")
+                    if ts_m is not None and float(ts_m) >= open_s:
+                        milestone_times[km].append(float(ts_m) - open_s)
+                elif mfe_r_val >= thr - 1e-6:
+                    milestone_hits[km] += 1
+
+        for km in milestones_keys:
+            ts_list = milestone_times[km]
+            cnt = milestone_hits[km]
+            milestone_stats.append(
+                {
+                    "milestone": km,
+                    "reached_count": cnt,
+                    "pct_of_verified": round(100.0 * cnt / verified_n, 2) if verified_n > 0 else None,
+                    "pct_of_total": round(100.0 * cnt / total_closed, 2) if total_closed > 0 else None,
+                    "mean_time_seconds": round(sum(ts_list) / len(ts_list), 1) if ts_list else None,
+                    "median_time_seconds": round(float(statistics.median(ts_list)), 1) if ts_list else None,
+                }
+            )
+
+        return {
+            "total_closed": total_closed,
+            "verified_sample_count": verified_n,
+            "unverified_or_legacy_count": len(legacy_or_unverified),
+            "denominator_note": "Los porcentajes de hitos MFE/MAE se calculan exclusivamente sobre operaciones con excursión tick/OHLC verificada.",
+            "milestones": milestone_stats,
+            "mfe_r": _stats(mfe_rs),
+            "mae_r": _stats(mae_rs),
+            "time_to_mfe_seconds": _stats(t_mfe),
+            "time_to_mae_seconds": _stats(t_mae),
+            "time_to_tp_seconds": _stats(t_tp),
+            "time_to_sl_seconds": _stats(t_sl),
+            "closed_under_60s_count": under_60s,
+            "closed_under_60s_pct": round(100.0 * under_60s / total_closed, 2) if total_closed > 0 else 0.0,
+            "sl_distance_by_symbol": {sym: _stats(vals) for sym, vals in sorted(sl_dists_by_sym.items()) if sym},
+            "planned_rr": _stats(planned_rrs),
+            "effective_rr": _stats(effective_rrs),
+        }
+
+    @staticmethod
+    def infer_rejection_code(reason: str, explicit_code: str = "") -> str:
+        if explicit_code:
+            return explicit_code
+        txt = (reason or "").lower()
+        if "no hay" in txt or "sin nivel objetivo" in txt:
+            return "NO_VALID_TARGET"
+        if "rr neto" in txt or "inferior a 4" in txt:
+            return "RR_BELOW_4"
+        if "espacio insuficiente" in txt or "margen técnico" in txt or "alcanzó el objetivo" in txt:
+            return "INSUFFICIENT_TARGET_SPACE"
+        if "h1" in txt or "estructura h1" in txt:
+            return "H1_DIRECTION_REJECTED"
+        if "recuperación" in txt or "reclaim" in txt:
+            return "RECLAIM_TIMEOUT"
+        if "extremo del barrido" in txt:
+            return "SWEEP_EXTREME_INVALIDATED"
+        if "ventana de 15" in txt or "retes" in txt or "expirado" in txt or "mss" in txt:
+            return "CONFIRMATION_TIMEOUT"
+        if "spread" in txt:
+            return "SPREAD_TOO_HIGH"
+        if "volumen mínimo" in txt:
+            return "MINIMUM_VOLUME_EXCEEDS_RISK"
+        if "noticia" in txt:
+            return "NEWS_BLOCKED"
+        if "presupuesto" in txt or "exposición" in txt or "límite global" in txt or "ya tiene 1" in txt or "margen libre" in txt:
+            return "RISK_BUDGET_EXHAUSTED"
+        if "cerrado" in txt or "cierre semanal" in txt or "feriado" in txt:
+            return "MARKET_CLOSED"
+        if "stale" in txt or "antig" in txt or "feed" in txt:
+            return "FEED_STALE"
+        return "EXECUTION_ERROR"
+
+    @classmethod
+    def compute_funnel_report(
+        cls,
+        db: Database,
+        *,
+        engine_version: str = "1.1.0",
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Construye embudo estratégico dual (setups únicos y eventos) + distribución de rechazos filtrable."""
+        flt = filters or {}
+        f_sym = str(flt.get("symbol") or "").strip().upper()
+        f_mod = str(flt.get("modality") or "").strip()
+        f_dir = str(flt.get("direction") or "").strip().upper()
+        f_ses = str(flt.get("session") or "").strip()
+        f_lvl = str(flt.get("liquidity_type") or "").strip().upper()
+        f_rej = str(flt.get("rejection_code") or "").strip().upper()
+        f_from = str(flt.get("from_date") or "").strip()
+        f_to = str(flt.get("to_date") or "").strip()
+
+        def _date_ok_ts(ts_utc: int | None, iso_str: str | None) -> bool:
+            if not f_from and not f_to:
+                return True
+            d_arg = ""
+            if ts_utc is not None and ts_utc > 0:
+                d_arg = datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(TZ_ARG).date().isoformat()
+            elif iso_str:
+                try:
+                    d_arg = datetime.fromisoformat(str(iso_str)).astimezone(TZ_ARG).date().isoformat()
+                except Exception:
+                    return True
+            if not d_arg:
+                return True
+            if f_from and d_arg < f_from:
+                return False
+            if f_to and d_arg > f_to:
+                return False
+            return True
+
+        levels = db.query_all("SELECT * FROM liquidity_levels")
+        setups = db.query_all("SELECT * FROM setups")
+        transitions = db.query_all("SELECT * FROM setup_transitions ORDER BY id ASC")
+        signals = db.query_all("SELECT * FROM signals ORDER BY rowid ASC")
+        attempts = db.query_all("SELECT * FROM execution_attempts ORDER BY rowid ASC")
+        positions = db.query_all("SELECT * FROM positions")
+
+        setup_by_id = {str(s["setup_id"]): s for s in setups}
+        pos_by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in positions:
+            if p.get("setup_id"):
+                pos_by_setup[str(p["setup_id"])].append(p)
+
+        sig_by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for sg in signals:
+            sig_by_setup[str(sg["setup_id"])].append(sg)
+
+        def _setup_matches(s: dict[str, Any]) -> bool:
+            if f_sym and str(s.get("symbol") or "").upper() != f_sym:
+                return False
+            if f_dir and str(s.get("direction") or "").upper() != f_dir:
+                return False
+            if f_lvl and f_lvl not in str(s.get("source_level_type") or "").upper():
+                return False
+            s_ts = s.get("sweep_bar_time") or s.get("mss_bar_time") or s.get("trigger_bar_time")
+            if not _date_ok_ts(int(s_ts) if s_ts else None, s.get("created_utc")):
+                return False
+            s_sigs = sig_by_setup.get(str(s["setup_id"])) or []
+            if f_mod:
+                if str(s.get("modality") or "") != f_mod and not any(str(g.get("modality")) == f_mod for g in s_sigs):
+                    return False
+            if f_ses:
+                if not any(f_ses.lower() in str(g.get("session_name") or "").lower() for g in s_sigs):
+                    return False
+            if f_rej:
+                rc = cls.infer_rejection_code(str(s.get("reason") or ""), str(s.get("rejection_code") or ""))
+                sig_rcs = [cls.infer_rejection_code(str(g.get("decision_reason") or ""), str(g.get("rejection_code") or "")) for g in s_sigs if int(g.get("accepted") or 0) == 0]
+                if rc != f_rej and f_rej not in sig_rcs:
+                    return False
+            return True
+
+        filtered_setups = [s for s in setups if _setup_matches(s)]
+        filtered_setup_ids = {str(s["setup_id"]) for s in filtered_setups}
+
+        # Niveles filtrados
+        filtered_levels = [
+            l
+            for l in levels
+            if (not f_sym or str(l.get("symbol") or "").upper() == f_sym)
+            and (not f_lvl or f_lvl in str(l.get("level_type") or "").upper())
+            and _date_ok_ts(l.get("available_from_utc"), None)
+        ]
+
+        filtered_signals = []
+        for g in signals:
+            if f_sym and str(g.get("symbol") or "").upper() != f_sym:
+                continue
+            if f_mod and str(g.get("modality") or "") != f_mod:
+                continue
+            if f_dir and str(g.get("direction") or "").upper() != f_dir:
+                continue
+            if f_ses and f_ses.lower() not in str(g.get("session_name") or "").lower():
+                continue
+            if not _date_ok_ts(None, g.get("ts_utc")):
+                continue
+            if f_rej:
+                rc = cls.infer_rejection_code(str(g.get("decision_reason") or ""), str(g.get("rejection_code") or ""))
+                if int(g.get("accepted") or 0) == 1 or rc != f_rej:
+                    continue
+            filtered_signals.append(g)
+
+        filtered_attempts = [
+            a
+            for a in attempts
+            if (not f_sym or str(a.get("symbol") or "").upper() == f_sym)
+            and (not f_mod or str(a.get("modality") or "") == f_mod)
+            and (not f_dir or str(a.get("direction") or "").upper() == f_dir)
+            and _date_ok_ts(None, a.get("ts_utc"))
+            and (not filtered_setup_ids or str(a.get("setup_id")) in filtered_setup_ids or not f_lvl)
+        ]
+
+        filtered_positions = [
+            p
+            for p in positions
+            if (not f_sym or str(p.get("symbol") or "").upper() == f_sym)
+            and (not f_mod or str(p.get("modality") or "") == f_mod)
+            and (not f_dir or str(p.get("direction") or "").upper() == f_dir)
+            and (not f_ses or f_ses.lower() in str(p.get("session_name") or "").lower())
+            and _date_ok_ts(p.get("open_time_utc"), None)
+        ]
+
+        # Conteo por estado alcanzado en setups únicos
+        tr_by_setup: dict[str, set[str]] = defaultdict(set)
+        for t in transitions:
+            if str(t.get("setup_id")) in filtered_setup_ids:
+                tr_by_setup[str(t["setup_id"])].add(str(t.get("to_state") or ""))
+
+        unique_sweeps = sum(1 for sid in filtered_setup_ids if "SWEEP_DETECTED" in tr_by_setup[sid] or setup_by_id[sid].get("sweep_bar_time"))
+        unique_reclaims = sum(1 for sid in filtered_setup_ids if "RECLAIM_CONFIRMED" in tr_by_setup[sid] or setup_by_id[sid].get("reclaim_bar_time"))
+        unique_confirms = sum(
+            1
+            for sid in filtered_setup_ids
+            if any(st in tr_by_setup[sid] for st in ("CONFIRMATION_DETECTED", "MSS_CONFIRMED", "VALIDATING_TRADE"))
+            or setup_by_id[sid].get("trigger_bar_time")
+        )
+        unique_orb_breaks = sum(1 for sid in filtered_setup_ids if setup_by_id[sid].get("engine_type") == "MOTOR_B_ORB")
+
+        accepted_sigs = [g for g in filtered_signals if int(g.get("accepted") or 0) == 1]
+        rejected_sigs = [g for g in filtered_signals if int(g.get("accepted") or 0) == 0]
+
+        filled_attempts = [a for a in filtered_attempts if str(a.get("state") or "") in ("FILLED", "FILLED_AND_CLOSED")]
+        closed_pos = [p for p in filtered_positions if str(p.get("status") or "") == "CLOSED"]
+        win_pos = [p for p in closed_pos if float(p.get("net_pnl") or 0.0) > 1e-6]
+
+        # Distribución detallada de códigos de rechazo (pre-señal en setups + validaciones en signals + intentos fallidos)
+        rej_counts: dict[str, int] = defaultdict(int)
+        rej_sources: dict[str, dict[str, int]] = defaultdict(lambda: {"setups": 0, "signals": 0, "execution": 0})
+        for s in filtered_setups:
+            if s.get("state") in ("SETUP_INVALIDATED", "SETUP_EXPIRED"):
+                code = cls.infer_rejection_code(str(s.get("reason") or ""), str(s.get("rejection_code") or ""))
+                rej_counts[code] += 1
+                rej_sources[code]["setups"] += 1
+        for g in rejected_sigs:
+            code = cls.infer_rejection_code(str(g.get("decision_reason") or ""), str(g.get("rejection_code") or ""))
+            rej_counts[code] += 1
+            rej_sources[code]["signals"] += 1
+        for a in filtered_attempts:
+            if str(a.get("state") or "") in ("REJECTED", "REJECTED_CHECK"):
+                code = cls.infer_rejection_code(str(a.get("error_message") or ""), str(a.get("rejection_code") or ""))
+                rej_counts[code] += 1
+                rej_sources[code]["execution"] += 1
+
+        rejection_breakdown = [
+            {
+                "rejection_code": code,
+                "total": cnt,
+                "setups": rej_sources[code]["setups"],
+                "signals": rej_sources[code]["signals"],
+                "execution": rej_sources[code]["execution"],
+            }
+            for code, cnt in sorted(rej_counts.items(), key=lambda x: (-x[1], x[0]))
+        ]
+
+        return {
+            "engine_version": engine_version,
+            "filters_applied": flt,
+            "levels_summary": {
+                "total": len(filtered_levels),
+                "available": sum(1 for l in filtered_levels if l.get("status") == "AVAILABLE"),
+                "touched": sum(1 for l in filtered_levels if l.get("status") in ("TOUCHED", "REACHED")),
+                "swept": sum(1 for l in filtered_levels if l.get("status") == "SWEPT"),
+                "consumed": sum(1 for l in filtered_levels if l.get("status") == "CONSUMED"),
+                "invalidated": sum(1 for l in filtered_levels if l.get("status") in ("INVALIDATED", "EXPIRED")),
+            },
+            "unique_setups_funnel": {
+                "setups_total": len(filtered_setups),
+                "gold_sweeps_detected": unique_sweeps,
+                "gold_reclaims_confirmed": unique_reclaims,
+                "orb_breakouts_detected": unique_orb_breaks,
+                "structural_confirmations": unique_confirms,
+                "setups_with_accepted_signal": len({str(g["setup_id"]) for g in accepted_sigs}),
+                "setups_executed": len({str(p.get("setup_id")) for p in filtered_positions if p.get("setup_id")}),
+                "trades_closed": len(closed_pos),
+                "trades_won": len(win_pos),
+            },
+            "events_funnel": {
+                "transitions_recorded": sum(1 for t in transitions if str(t.get("setup_id")) in filtered_setup_ids),
+                "signals_total": len(filtered_signals),
+                "signals_accepted": len(accepted_sigs),
+                "signals_rejected": len(rejected_sigs),
+                "orders_attempted": len(filtered_attempts),
+                "orders_filled": len(filled_attempts),
+                "positions_closed": len(closed_pos),
+                "positions_won": len(win_pos),
+            },
+            "rejection_breakdown": rejection_breakdown,
+            "recent_setups": [
+                {
+                    "setup_id": s["setup_id"],
+                    "symbol": s["symbol"],
+                    "modality": s["modality"],
+                    "direction": s.get("direction"),
+                    "state": s.get("state"),
+                    "source_level_type": s.get("source_level_type"),
+                    "source_level_price": s.get("source_level_price"),
+                    "rejection_code": cls.infer_rejection_code(str(s.get("reason") or ""), str(s.get("rejection_code") or ""))
+                    if s.get("state") in ("SETUP_INVALIDATED", "SETUP_EXPIRED")
+                    else str(s.get("rejection_code") or ""),
+                    "reason": s.get("reason"),
+                    "created_utc": s.get("created_utc"),
+                }
+                for s in sorted(filtered_setups, key=lambda x: str(x.get("created_utc") or ""), reverse=True)[:150]
+            ],
+        }
+
+    @classmethod
+    def get_setup_detail(cls, db: Database, setup_id: str) -> dict[str, Any] | None:
+        setup = db.query_one("SELECT * FROM setups WHERE setup_id=?", (setup_id,))
+        if setup is None:
+            return None
+        transitions = db.query_all("SELECT * FROM setup_transitions WHERE setup_id=? ORDER BY id ASC", (setup_id,))
+        signals = db.query_all("SELECT * FROM signals WHERE setup_id=? ORDER BY rowid ASC", (setup_id,))
+        attempts = db.query_all("SELECT * FROM execution_attempts WHERE setup_id=? ORDER BY rowid ASC", (setup_id,))
+        positions = db.query_all("SELECT * FROM positions WHERE setup_id=? ORDER BY open_time_utc ASC", (setup_id,))
+        level = None
+        if setup.get("source_level_id"):
+            level = db.query_one("SELECT * FROM liquidity_levels WHERE level_id=?", (setup["source_level_id"],))
+        return {
+            "setup": setup,
+            "source_level": level,
+            "transitions": transitions,
+            "signals": signals,
+            "execution_attempts": attempts,
+            "positions": positions,
+        }

@@ -1,71 +1,38 @@
-# Arquitectura de NanoLiquidity V1.0
+# Arquitectura Técnica — NanoLiquidity V1.1
 
-## 1. Principios de Diseño
+## 1. Principio de Motor Único y Paridad Causal
+`NanoLiquidityEngine` ([engine.py](file:///C:/NanoLabs/NanoLiquidity/nanoliquidity/engine.py)) concentra íntegramente las estrategias (`strategy_liquidity.py`, `strategy_orb.py`), evaluación de liquidez (`liquidity.py`), riesgo y TP fijo 4R (`risk.py`), ejecución/reconciliación (`execution.py`) y contabilidad (`accounting.py`). Los modos operativos se aíslan mediante adaptadores sin lógica estratégica:
 
-- **Independencia total**: No comparte código en tiempo de ejecución, bases de datos, puertos ni Magic Numbers con `NanoMachineGun` ni con otros bots del entorno.
-- **Desacoplamiento Motor / Dashboard**: El motor (`nanoliquidity/engine.py`) y el servidor web (`nanoliquidity/dashboard_api.py`) corren en procesos separados sincronizados a través de SQLite en modo **WAL** (`busy_timeout=5000`, transacciones `BEGIN IMMEDIATE` para operaciones críticas de riesgo y estado).
-- **Bloqueo de instancia única**: `SingleInstanceLock` utiliza `msvcrt.locking` sobre `data/engine.lock` para impedir dos instancias simultáneas del motor.
-- **Idioma y zonas horarias**:
-  - Persistencia interna: **UTC** (`INTEGER` epoch en segundos o ISO-8601 `+00:00`).
-  - Visualización en UI y corte diario contable: **`America/Argentina/Buenos_Aires`**.
-  - Sesiones estratégicas mediante IANA `zoneinfo`: `Asia/Tokyo`, `Europe/London`, `America/New_York` (manejo automático de horario de verano DST sin desfases fijos).
+| Adaptador / Componente | Live / Monitor (`MONITOR_ONLY`, `DEMO_ORDERS`) | Backtest (`BACKTEST`) |
+|---|---|---|
+| Reloj (`clock.py`) | `RealClock` (UTC del sistema) | `SimulatedClock` (avance discreto estricto) |
+| Planificador de eventos (`parity.py`) | Ciclo real MT5 | `ChronologicalEventPlanner` (min-heap `BAR_CLOSE`, `ORB`, `ROLLOVER`, `NEWS`, `PENDING_ARRIVAL`) |
+| Gateway Broker (`mt5_gateway.py` / `virtual_broker.py`) | `RealMT5Gateway` | `VirtualBrokerGateway` (prohibido `RealMT5Gateway` en `BACKTEST`) |
+| Fuente de precios / calendario | MT5 + `EconomicCalendarService` | `HistoryWarehouse` Parquet (M1/M5/M15/H1, ticks Bid/Ask, calendario histórico USD) |
+| Persistencia (`db.py`) | `data/nanoliquidity.sqlite3` | `data/backtests/<run_id>/run.sqlite3` (corridas previas V1.0 protegidas con `read_only=True`) |
 
-## 2. Verificación Empírica de Timestamps MT5 (Pepperstone-Demo)
+---
 
-Durante la fase de arquitectura se inspeccionaron barras históricas reales de `NAS100` (`M15`, `M1`, `H1`) y `XAUUSD` (`H1`, `M1`) en la cuenta `Pepperstone-Demo:61646307`:
+## 2. Ciclo de Vida Milisegundo y Excursiones (`virtual_broker.py` + `execution.py`)
 
-- **15 de julio de 2026 (EDT, UTC-4)**: El salto de volumen de apertura estadounidense (09:30 NY = 13:30 UTC) aparece en la barra `16:30` del servidor MT5 (+3 horas = `10800s`).
-- **28 de octubre de 2026 (entre el cambio DST europeo del 25-oct y el estadounidense del 01-nov)**: Nueva York seguía en EDT (UTC-4, 09:30 NY = 13:30 UTC). La apertura estadounidense aparece en la barra `16:30` del servidor MT5 (+3 horas = `10800s`), confirmando que Pepperstone **NO** sigue el DST europeo sino el estadounidense.
-- **4 de diciembre de 2026 (EST, UTC-5)**: La apertura estadounidense (09:30 NY = 14:30 UTC) aparece en la barra `16:30` del servidor MT5 (+2 horas = `7200s`), y el pico de noticias NFP (08:30 NY = 13:30 UTC) aparece en la barra `15:30`. El cierre semanal del viernes ocurrió en la barra M1 de `23:54` servidor (`16:54` NY).
-
-En consecuencia, `nanoliquidity/time_utils.py` calcula el desfase del servidor dinámicamente en cada instante mediante:
-
-```python
-offset_seconds = 7 * 3600 + ny_utcoffset_seconds  # +7200s en EST, +10800s en EDT
+```mermaid
+flowchart LR
+    S["Señal cerrada M1<br/>(signal_time_msc)"] --> R["order_send<br/>(request_time_msc)"]
+    R -->|latency_ms > 0| P["Cola pending_orders<br/>retcode=10008 (PENDING_FILL)"]
+    R -->|latency_ms == 0| F["Fill Bid/Ask + slippage<br/>(fill_time_msc)"]
+    P -->|advance_to >= arrival_msc| F
+    F --> A["SL/TP activos desde<br/>sl_tp_active_from_msc + 1ms"]
+    A --> T["Ticks / OHLC causales:<br/>MFE, MAE e hitos 0.5R..4.0R"]
+    T --> C["Cierre VERIFIED / OHLC<br/>(close_time_msc)"]
 ```
 
-Esto alinea exactamente la medianoche `00:00` del servidor MT5 con el rollover bancario de `17:00 America/New_York`, evitando cualquier error durante cambios de horario de verano o durante la semana intermedia entre DST europeo y estadounidense.
+- **Protección post-fill sin ampliar SL**: ante fills con deslizamiento adverso en `DEMO_ORDERS` o `VirtualBrokerGateway`, `ExecutionManager._verify_and_remediate_post_fill` recalcula riesgo y RR reales; si el riesgo excede `USD 25.00` ejecuta cierre correctivo (`CORRECTIVE_RISK_EXCEEDED`), y si solo cae el RR (`< 4.0R`) intenta reajustar TP (`_recompute_tp_for_4r_within_target`) únicamente dentro de la liquidez ya validada sin tocar el SL.
 
-## 3. Componentes del Sistema
+---
 
-| Módulo | Responsabilidad |
-|---|---|
-| `nanoliquidity/models.py` | Enumeraciones (`OperationalMode`, `ModalityId`, `SetupState`, `CloseReason`) y estructuras de dominio |
-| `nanoliquidity/time_utils.py` | Conversión MT5 <-> UTC, zonas IANA, corte 00:00 ART, rollover 17:00 NY, feriados US y cierres anticipados |
-| `nanoliquidity/config.py` | Esquema, validación estricta y persistencia atómica de `config.json` |
-| `nanoliquidity/db.py` | SQLite WAL, migraciones versionadas (`schema_migrations`), transacciones atómicas y auditoría con deduplicación |
-| `nanoliquidity/mt5_gateway.py` | Pasarela `MT5Gateway` / `RealMT5Gateway`, validación DEMO/USD/Hedge, retcodes y cálculo de margen/beneficio |
-| `nanoliquidity/market_data.py` | Captura de velas cerradas (`close_time <= now_utc`), ticks frescos y detección de huecos |
-| `nanoliquidity/liquidity.py` | Pivotes 2+2 sin repintado, estructura H1, sesiones, PDH/PDL por jornada verificada y consolidación a 1 tick |
-| `nanoliquidity/strategy_liquidity.py` | Motor A compartido para V1 (`GOLD_LIQUIDITY_TREND`) y V2 (`GOLD_LIQUIDITY_FREE`) |
-| `nanoliquidity/strategy_orb.py` | Motor B (`NASDAQ_OPENING_RANGE`) con rango `09:30-09:45` NY y retesteo obligatorio |
-| `nanoliquidity/risk.py` | Selección del objetivo más cercano, lotaje redondeado hacia abajo, RR neto >= 4R, reserva atómica y prioridad alternada |
-| `nanoliquidity/calendar_service.py` | Calendario económico real (Faireconomy JSON + adaptador MQL5 opcional) y verificación de cobertura |
-| `nanoliquidity/execution.py` | Envío idempotente, `order_check`, reconciliación de fills/respuestas inciertas, cierres correctivos y cierre semanal |
-| `nanoliquidity/accounting.py` | Contabilidad exclusiva NanoLiquidity, MFE/MAE, métricas matemáticas y comparativas |
-| `nanoliquidity/clock.py` | Abstracción de reloj (`RealClock` / `VirtualClock`) inyectada en motor, riesgo, estrategias y DB |
-| `nanoliquidity/history_downloader.py` | Descarga incremental MT5 (`H1`/`M15`/`M5`/`M1` + ticks Bid/Ask + calendario USD) en Parquet + `manifest.sqlite3` |
-| `nanoliquidity/virtual_broker.py` | Broker Virtual compatible con `MT5Gateway` (ticks reales, gaps, slippage, latencia, swaps rollover y ambigüedad OHLC) |
-| `nanoliquidity/parity.py` | Grabador de trazas Demo (`ParityRecorder`) y auditor determinista de paridad (`verify_trace_parity`) |
-| `nanoliquidity/backtest.py` | Orquestador de backtesting con motor único (`NanoLiquidityEngine`), checkpoints pausa/reanudación, informes y replay gráfico independiente del CWD (`_resolve_run_files`) |
-| `nanoliquidity/chart_export.py` | Generación de PNG M15/M1 en tema claro (`render_trade_png`) y ZIP de auditoría visual (`build_visual_audit_zip`) |
-| `nanoliquidity/engine.py` | Loop principal autónomo (compartido entre `MONITOR_ONLY`, `DEMO_ORDERS` y `BACKTEST`) |
-| `nanoliquidity/exports.py` | Generación de CSV, JSON y ZIP de diagnóstico libre de credenciales |
-| `nanoliquidity/dashboard_api.py` | FastAPI + WebSocket `/ws/live` + endpoints `/api/backtest/*` + PBKDF2 + CSRF + SPA estática |
-| `mql5/NanoLiquidityCalendarExporter.mq5` | Adaptador opcional MQL5 para exportar calendario nativo y sesiones reales `SymbolInfoSessionTrade` |
+## 3. Módulo de Almacén Histórico, Auditoría y Dashboard
 
-## 4. Arquitectura de Backtesting con Motor Único
-
-- **Prohibición estructural de motores paralelos**: El modo `BACKTEST` instancia exactamente `NanoLiquidityEngine` con las mismas clases `LiquidityHunterEngine`, `NasdaqORBEngine`, `RiskBudgetManager`, `ExecutionManager`, `EconomicCalendarService` y `AccountingService`. Solo se intercambian adaptadores: `VirtualClock`, `VirtualBrokerGateway` y SQLite aislado por corrida (`data/backtests/<run_id>/run.sqlite3`).
-- **Bloqueo de seguridad**: `NanoLiquidityEngine.__init__` lanza `RuntimeError` si `operational_mode == "BACKTEST"` se intenta sobre `RealMT5Gateway` o `RealClock`.
-- **Calentamiento sin órdenes**: Durante `[warmup_start_utc, start_utc)` el motor ejecuta en `MONITOR_ONLY` construyendo sesiones, PDH/PDL, pivotes H1/M5 y rangos; al cruzar `start_utc` cambia a `BACKTEST` habilitando la ejecución virtual con `demo_orders_authorized=False` (solo activado vía virtual adapter).
-- **Almacén Parquet**: `data/history/` separa particiones mensuales `bars/<SYM>/<TF>/<YYYY-MM>.parquet`, `ticks/<SYM>/<YYYY-MM>.parquet`, `calendar/<YYYY-MM>.parquet`, `specs/<SYM>.json` y el manifiesto `manifest.sqlite3`.
-
-## 5. Puertos y Magic Numbers (Sin Conflictos)
-
-- Puerto del Dashboard: **`127.0.0.1:8771`** (exclusivo; `NanoMachineGun` usa 8765/8768).
-- Magic Numbers:
-  - `GOLD_LIQUIDITY_TREND`: **`26120101`**
-  - `GOLD_LIQUIDITY_FREE`: **`26120102`**
-  - `NASDAQ_OPENING_RANGE`: **`26120103`**
-  (Los proyectos previos `NanoMachineGun*` utilizan `26012031..26012034`).
+- **`history_downloader.py`**: almacena velas (`H1`, `M15`, `M5`, `M1`), ticks Bid/Ask reales en Parquet particionado mensual, catálogo de especificaciones y calendario económico; `_detect_df_bar_gaps` distingue discontinuidades reales (`DATA_MISSING_GAP`) de cierres anticipados US (`>= 12:45 NY`) y feriados completos.
+- **`accounting.py`**: calcula tablas de excursiones (`compute_excursion_audit` con hitos `0.5R..4.0R`, muestras verificadas vs legacy y cierres `<60s`), embudos duales único-setup / eventos (`compute_funnel_report`), inspección de setups (`get_setup_detail`) e inferencia compatible de códigos `RejectionCode` sobre bases V1.0 de solo lectura.
+- **`backtest.py` & `chart_export.py`**: clasifican cada jornada (`COMPLETO`, `SIN_OPERACIONES`, `PARCIAL`, `DOMINGO_APERTURA`, `FERIADO_SIN_SESION`, `EXCLUIDO_FALTA_DATOS` + `denominator_policy`), soportan pausa/reanudación con checkpoints que preservan órdenes pendientes y excursiones parciales, y generan paquetes `visual_audit.zip` + PNGs auditables con `engine_version` explícita (`1.0.0` / `1.1.0`).
+- **`dashboard_api.py` & `static/`**: FastAPI + WebSocket `/ws/live` + autenticación PBKDF2-HMAC-SHA256 y CSRF, interfaz 100% en español bajo el estándar NanoLabs Theme 2, gráficos interactivos Lightweight Charts (`index.html`, `app.js`, `charts.js`), embudo filtrable e inspector de setups.

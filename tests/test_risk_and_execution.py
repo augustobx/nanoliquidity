@@ -27,11 +27,17 @@ def test_lot_rounding_min_lot_margin_and_slippage_repair(temp_env):
     q = QuoteTick("XAUUSD", now_u, now_u * 1000, 3704.8, 3705.0)
     gw.ticks["XAUUSD"] = q
 
-    # 1) Lotaje válido redondeado hacia abajo (6.1034 USD / 0.01 lot -> 0.04 cuesta USD 24.41 <= 25.00)
+    # 1) Con swap previsible V1.1 (predictable_swap_days=1), 0.04 superaría USD 25 -> redondeo estricto hacia abajo a 0.03
     plan = evaluate_trade_plan(gw, cfg, default_xau_spec(), q, Side.BUY, 3699.0, lvls, 10000.0, 25.0, now_u)
     assert plan.approved is True
-    assert plan.volume == 0.04
+    assert plan.volume == 0.03
     assert plan.reserved_risk_usd <= 25.0
+    assert plan.estimated_swap_usd > 0
+
+    # Sin swap previsible (0 días), 0.04 cuesta ~USD 24.41 <= 25.00
+    cfg_noswap = {**cfg, "execution": {**cfg["execution"], "predictable_swap_days": 0}}
+    plan_ns = evaluate_trade_plan(gw, cfg_noswap, default_xau_spec(), q, Side.BUY, 3699.0, lvls, 10000.0, 25.0, now_u)
+    assert plan_ns.approved is True and plan_ns.volume == 0.04
 
     # 2) Volumen mínimo incompatible cuando SL es demasiado ancho (> USD 25 para 0.01 lot)
     plan_wide = evaluate_trade_plan(gw, cfg, default_xau_spec(), q, Side.BUY, 3670.0, lvls, 10000.0, 25.0, now_u)

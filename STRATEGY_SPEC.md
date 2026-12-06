@@ -1,64 +1,48 @@
-# Especificación de Estrategias — NanoLiquidity V1.0
+# Especificación Estratégica — NanoLiquidity V1.1 (`engine_version = 1.1.0`)
 
-Este documento describe exactamente las reglas implementadas en el código fuente, sin indicadores adicionales ni inteligencia artificial.
-
-## 1. Motor A: XAUUSD Liquidity Hunter (`nanoliquidity/strategy_liquidity.py`)
-
-Consumido simultáneamente por **V1 (`GOLD_LIQUIDITY_TREND`)** y **V2 (`GOLD_LIQUIDITY_FREE`)** desde un único núcleo de detección para impedir divergencias de sincronización.
-
-### 1.1. Niveles de Liquidez (`nanoliquidity/liquidity.py`)
-- **PDH / PDL**: máximo y mínimo de la última jornada operativa completa previa (rollover `17:00 America/New_York`) con al menos 12 velas M5 verificadas. Soporta fines de semana, feriados y sesiones parciales.
-- **Sesiones estratégicas** (disponibles solo tras finalizar su ventana):
-  - **Asia**: `09:00–15:00` `Asia/Tokyo` (`ASIA_HIGH`, `ASIA_LOW`).
-  - **Londres**: `08:00–11:00` `Europe/London` (`LONDON_HIGH`, `LONDON_LOW`).
-  - **Nueva York**: `08:30–11:30` `America/New_York` (`NY_HIGH`, `NY_LOW`).
-- Mientras una sesión está abierta (`start_utc <= now_utc < end_utc`), se expone como `FORMING` (provisional en gráfico, no operable).
-- Si dos niveles del mismo lado coinciden dentro de `1 * trade_tick_size` (`0.01` en XAUUSD), se consolidan preservando sus etiquetas originales en `merged_labels`.
-- Un nivel barrido se marca como `SWEPT` y luego consumido (`consumed_level_ids`) para impedir múltiples entradas repetidas del mismo motor sobre el mismo nivel.
-
-### 1.2. Estructura H1 y Pivotes 2+2
-- Pivote Swing High: vela cerrada `i` cuyo `high` es estrictamente mayor que el de las 2 velas cerradas previas y las 2 velas cerradas posteriores.
-- Pivote Swing Low: vela cerrada `i` cuyo `low` es estrictamente menor que las 2 velas cerradas previas y 2 posteriores.
-- Confirmación estricta al cierre de la vela `i + 2` (`confirmed_at_utc = bars[i+2].close_time`). Nunca se usa retroactivamente.
-- Clasificación sobre los 2 últimos Swing Highs y 2 últimos Swing Lows confirmados:
-  - `ALCISTA`: `SH2 > SH1` y `SL2 > SL1`.
-  - `BAJISTA`: `SH2 < SH1` y `SL2 < SL1`.
-  - `LATERAL`: estructura mixta.
-  - `INDETERMINADA`: menos de 2 SH o menos de 2 SL confirmados.
-- **Diferencia exclusiva V1 vs V2 (`check_h1_filter`)**: V1 exige `ALCISTA` para `BUY` y `BAJISTA` para `SELL` (verificado tanto al confirmar el setup como antes de enviar la orden). V2 registra la estructura H1 pero nunca rechaza por ella.
-
-### 1.3. Secuencia Obligatoria (BUY y SELL simétrico)
-1. **Nivel disponible**: nivel inferior (`LOW`) disponible para `BUY` o superior (`HIGH`) para `SELL`.
-2. **Barrido M5**: vela M5 cerrada penetra el nivel al menos `1 * tick_size` (`bar.low <= level - tick` para BUY; `bar.high >= level + tick` para SELL). Un simple toque no califica.
-3. **Recuperación M5**: cierre M5 por encima del nivel (`BUY`) o por debajo (`SELL`) en la vela del barrido o dentro de las siguientes **3 velas M5**. Mientras no se recupera, se actualiza `sweep_extreme`. Si expira la ventana, pasa a `SETUP_EXPIRED`.
-4. **Market Structure Shift (MSS)**: existe un pivote M5 relevante (`HIGH` para BUY, `LOW` para SELL) ya confirmado **estrictamente antes** de la vela del barrido. Una vela M5 cerrada **estrictamente posterior** a la recuperación (dentro de las siguientes **6 velas M5**) debe cerrar más allá de dicho pivote (`close > mss_level` para BUY; `close < mss_level` para SELL). Mecha sin cierre no califica.
-5. **Retroceso y Gatillo M1**: dentro de los **15 minutos** posteriores a la confirmación del MSS, una vela M1 cerrada debe:
-   - Tocar/atravesar `mss_level` (tolerancia inicial configurable `1 * tick_size`).
-   - Cerrar nuevamente más allá de `mss_level`.
-   - Tener cuerpo direccional (`close > open` para BUY; `close < open` para SELL).
-   - No romper `sweep_extreme`.
-6. **SL estructural**: `sweep_extreme - sl_buffer_ticks * tick_size` (BUY) o `+` (SELL), normalizado a `tick_size`.
+Todas las reglas operan exclusivamente sobre **velas cerradas** confirmadas, **sin repintado** y con **un único motor estratégico compartido** entre `BACKTEST`, `MONITOR_ONLY` y `DEMO_ORDERS`. El modo `LIVE` permanece deshabilitado.
 
 ---
 
-## 2. Motor B: NAS100 Opening Range Breakout (`nanoliquidity/strategy_orb.py`)
+## 1. Modalidades y Presupuesto Compartido
 
-Operado por **V3 (`NASDAQ_OPENING_RANGE`)** sobre `NAS100`.
+| Modalidad | Símbolo | Magic Number | Motor | Filtro H1 |
+|---|---|---|---|---|
+| `GOLD_LIQUIDITY_TREND` (V1) | `XAUUSD` | `26120101` | Motor A (`LiquidityHunterEngine`) | Obligatorio (`ALCISTA`→BUY, `BAJISTA`→SELL) |
+| `GOLD_LIQUIDITY_FREE` (V2) | `XAUUSD` | `26120102` | Motor A (`LiquidityHunterEngine`) | Omitido en ejecución (registrado en auditoría) |
+| `NASDAQ_OPENING_RANGE` (V3) | `NAS100` | `26120103` | Motor B (`NasdaqORBEngine`) | Sin filtro H1; ventana `09:30–11:00 NY` |
 
-1. **Formación del rango**: velas M1 cerradas desde las `09:30` inclusive hasta las `09:45` exclusive `America/New_York` (15 velas M1).
-2. **Integridad obligatoria**: si falta al menos una vela M1 (`bar_count < 15`) o la jornada es feriado estadounidense (`us_observed_holiday` / evento `Holiday` USD), el estado pasa a `INCOMPLETE_DATA` o `INVALID_HOLIDAY` y no opera.
-3. **Ventana operativa**: desde `09:45` hasta `11:00 America/New_York`. No abre nuevas posiciones tras las `11:00 NY`.
-4. **Rompimiento M5**: vela M5 cerrada estrictamente por encima de `OR_HIGH` (BUY) o por debajo de `OR_LOW` (SELL), viniendo desde dentro o borde del rango.
-5. **Retesteo obligatorio (15 min)**: dentro de los siguientes 15 minutos (y antes de las `11:00 NY`), una vela M1 cerrada debe tocar `OR_HIGH`/`OR_LOW` (tolerancia `1 * tick_size`), cerrar más allá del borde con cuerpo direccional.
-6. **Invalidaciones**: cierre M5 de regreso dentro del rango, llegada al objetivo de liquidez antes de entrar, vencimiento de 15 minutos, fin de ventana 11:00 NY, o datos incompletos.
-7. **SL estructural**: detrás del extremo real formado durante la fase de retesteo (`retest_extreme +/- sl_buffer_ticks * tick_size`).
-8. **Objetivos de liquidez para NAS100**: `PDH/PDL`, `PREV_RTH_HIGH/LOW` (`09:30–16:00 NY` previo), `OVERNIGHT_HIGH/LOW` (entre cierre RTH previo y `09:30 NY` actual sobre cotizaciones válidas) y niveles de sesión disponibles.
+- **Riesgo máximo por operación**: `USD 25.00`.
+- **Presupuesto diario y exposición simultánea**: pérdida diaria máxima `USD 100.00` (`daily_loss_budget_usd`, corte `00:00 America/Argentina/Buenos_Aires`) y exposición simultánea máxima `USD 75.00` (`max_simultaneous_exposure_usd`, máx. 3 posiciones simultáneas de hasta USD 25), con prioridad alternada entre `V1` y `V2` en señales simultáneas de oro.
+- **TP Operativo Fijo `4.0R` neto**: toda operación aprobada valida que el nivel de liquidez `AVAILABLE` más cercano en dirección del trade ofrezca espacio neto `>= 4.00R` descontando spread, buffer de deslizamiento, comisión ida/vuelta y swap previsible (`predictable_swap_days = 1`), y fija el Take Profit exactamente en **`4.00R` netos** (`tp_method = "FIXED_4R"`).
 
 ---
 
-## 3. Máquina de Estados Persistente
+## 2. Motor A — XAUUSD V1.1 (`LiquidityHunterEngine`)
 
-Estados implementados en `SetupState` (`models.py`) y registrados en `setup_transitions`:
-`INITIALIZING`, `DATA_UNAVAILABLE`, `MARKET_CLOSED`, `SCANNING`, `WAITING_LIQUIDITY_SWEEP`, `SWEEP_DETECTED`, `WAITING_RECLAIM`, `RECLAIM_CONFIRMED`, `WAITING_MSS`, `MSS_CONFIRMED`, `WAITING_RETEST`, `RETEST_DETECTED`, `WAITING_TRIGGER`, `VALIDATING_TRADE`, `READY_TO_EXECUTE`, `ORDER_SUBMITTED`, `POSITION_OPEN`, `POSITION_CLOSED`, `SETUP_INVALIDATED`, `SETUP_EXPIRED`, `NEWS_BLOCKED`, `RISK_BLOCKED`, `EXECUTION_ERROR`, `PAUSED`.
+1. **Niveles monitoreados (`liquidity.py`)**: `PDH/PDL` y rangos de sesiones `ASIA` (`18:00–02:00 NY`), `LONDRES` (`08:00–12:00 Europe/London`) y `NUEVA_YORK` (`08:00–13:30 NY`), consolidados a `level_consolidate_ticks`.
+   - Ciclo de vida estricto: `AVAILABLE -> TOUCHED -> SWEPT -> CONSUMED / INVALIDATED / EXPIRED` (prioridad `INVALIDATED > CONSUMED > EXPIRED > SWEPT > TOUCHED > AVAILABLE > FORMING`).
+2. **Detección causal de barrido M5 (`evaluate_causal_sweep`)**:
+   - Exige cruce real y verificable respecto a la barra previa (`NORMAL_CROSS` o `GAP_THROUGH`).
+   - `TOUCH_ONLY` (toque exacto sin cruce `>= 1 tick`), `ALREADY_BEYOND` (ya venía más allá del nivel sin cruce causal) y `NO_CROSS` quedan rechazados y el nivel consumido en `ALREADY_BEYOND` no se reactiva retroactivamente.
+3. **Recuperación M5 (`RECLAIM_CONFIRMED`)**:
+   - El precio debe cerrar nuevamente del lado válido del nivel (`close > level` en BUY, `close < level` en SELL) en la misma vela del barrido o dentro de las siguientes `reclaim_max_m5_bars = 3` velas M5; de lo contrario expira (`RECLAIM_TIMEOUT`).
+   - Si una vela posterior rompe el extremo del barrido antes de confirmar, el setup queda invalidado (`SWEEP_EXTREME_INVALIDATED`).
+4. **Confirmación estructural M1 `2+2` (`WAITING_CONFIRMATION -> CONFIRMATION_DETECTED`)**:
+   - Reemplaza al antiguo MSS M5 + retesteo M1 de V1.0.
+   - Dentro de los **`confirmation_window_minutes = 15`** posteriores al cierre del reclaim M5, se busca un pivote estructural M1 `2+2` (`HIGH` para BUY, `LOW` para SELL) formado cronológicamente desde el tramo del barrido (`bar_open_time >= sweep_bar.open_time`), confirmado al cierre de la barra señal (`confirmed_at_utc <= m1.close_time`), **y no roto por ninguna vela M1 previa** (evita confirmaciones retroactivas).
+   - El gatillo ocurre al cierre de la primera vela M1 posterior que rompe el nivel del pivote (`m1.close > pivot` en BUY, `m1.close < pivot` en SELL).
+5. **Stop Loss y spread Ask**:
+   - Calculado a partir de `sweep_extreme` + `sl_buffer_ticks`; en `SELL` suma obligatoriamente el `observed_spread_px` Ask estimado. Todo el desglose queda guardado en `sl_audit`.
 
-Al reiniciar el motor, los setups activos previos que no llegaron a ejecutarse se marcan como `SETUP_EXPIRED` para evitar ejecuciones retroactivas sobre señales vencidas.
+---
+
+## 3. Motor B — NAS100 Opening Range V1.1 (`NasdaqORBEngine`)
+
+1. **Opening Range (`09:30–09:45 NY`)**: validado en velas M1 completas (`integrity_ok = True`), bloqueado en feriados US o rangos incompletos.
+2. **Rompimiento M5 y ventana operativa**: primera vela M5 cerrada entre `09:45` y `11:00 NY` cuyo cierre supere `ORH` (BUY) o perfore `ORL` (SELL). Si una M5 posterior cierra dentro del rango antes del gatillo, se invalida (`STRUCTURE_NOT_CONFIRMED`).
+3. **Retesteo completo multi-vela y vida de niveles**:
+   - Desde `breakout_bar.close_time` hasta `retest_deadline_utc` (máx. 15 min / 11:00 NY), registra todas las excursiones del retesteo (`retest_extreme`), verifica contacto dentro de `retest_tolerance_ticks` + vela M1 de continuación fuera del rango.
+   - Actualiza causalmente niveles externos `NAS100` (`AVAILABLE -> TOUCHED -> SWEPT -> CONSUMED`); si el precio alcanza el objetivo externo antes del gatillo, invalida el setup (`INSUFFICIENT_TARGET_SPACE`).
+4. **SL Estructural Conservador (`_compute_structural_sl`)**:
+   - Selecciona el extremo más conservador entre `retest_extreme` y el último pivote M5 `2+2` confirmado sin lookahead dentro de la sesión (`>= or_start_utc` y `confirmed_at_utc <= trigger_close_utc`), aplica `sl_buffer_ticks` (+ spread en SELL) sin piso arbitrario de puntos y persiste el desglose en `sl_audit`.

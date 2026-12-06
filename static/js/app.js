@@ -1,4 +1,4 @@
-/* SPA Principal NanoLiquidity V1.0 — Visual NanoLabs Theme 2 */
+/* SPA Principal NanoLiquidity V1.1 — Visual NanoLabs Theme 2 */
 (function () {
   "use strict";
 
@@ -42,6 +42,9 @@
     btRuns: [],
     btSelectedRunId: "",
     btReport: null,
+    btFunnel: null,
+    btFunnelFilter: { symbol: "", modality: "", direction: "", session: "", rejection_code: "" },
+    btSetupInspect: null,
     btTradeChart: null,
     btTradeChartTf: "M5",
     btPollTimer: null,
@@ -63,7 +66,7 @@
       extra_slippage_ticks: 0,
       use_ticks_if_available: true,
       apply_news_filter: true,
-      note: "",
+      note: "Corrida V1.1 TP fijo 4R · V1+V2+V3 alta fidelidad",
     },
     modal: null,
     loginError: "",
@@ -255,7 +258,7 @@
         <div class="nl-login-brand-col">
           <div class="nl-login-area">
             <span class="nl-login-area-dot"></span>
-            <span>NanoLiquidity V1.0 · Trading Algorítmico Cuantitativo</span>
+            <span>NanoLiquidity V1.1 · Trading Algorítmico Cuantitativo</span>
           </div>
           <div id="nl-login-hero" class="nl-login-hero">
             <h1 class="nl-login-title">NanoLiquidity</h1>
@@ -280,7 +283,7 @@
                 </svg>
               </div>
               <div>
-                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.0"}</h2>
+                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.1"}</h2>
                 <p class="desc">${isSetup ? "Defina su usuario y contraseña de operador local para proteger el panel." : "Panel de Control Financiero y Auditoría · Tema Claro"}</p>
               </div>
             </div>
@@ -382,7 +385,7 @@
               </div>
             </div>
             <div class="bh-brand-text">
-              <span class="bh-brand-name">NanoLiquidity V1.0</span>
+              <span class="bh-brand-name">NanoLiquidity V1.1</span>
               <span class="bh-brand-sub">Pepperstone DEMO · XAUUSD &amp; NAS100</span>
             </div>
           </a>
@@ -1032,15 +1035,18 @@
         <div class="nl-card">
           <h3>Corridas de Backtest y Progreso Real</h3>
           <div class="overflow-x-auto custom-scrollbar">
-            <table class="nl-table min-w-900">
-              <thead><tr><th>ID Corrida</th><th>Estado / Fase</th><th>Progreso Real</th><th>Fecha Simulada</th><th>Ops</th><th>Neto USD</th><th>Duración / Vel.</th><th>Acciones</th></tr></thead>
+            <table class="nl-table min-w-1000">
+              <thead><tr><th>ID Corrida</th><th>Motor</th><th>Estado / Fase</th><th>Progreso Real</th><th>Fecha Simulada</th><th>Ops</th><th>Neto USD</th><th>Duración / Vel.</th><th>Acciones</th></tr></thead>
               <tbody>
                 ${runs.map((r) => {
                   const s = r.metrics || {};
+                  const ver = r.engine_version || "1.0.0";
+                  const verTone = String(ver).startsWith("1.1") ? "info" : "neutral";
                   const tone = r.status === "COMPLETED" ? "success" : r.status === "RUNNING" || r.status === "QUEUED" ? "info" : r.status === "PAUSED" ? "warning" : "danger";
                   return `
                     <tr>
                       <td class="mono"><strong>${esc(r.run_id)}</strong></td>
+                      <td>${chip("V" + ver, verTone)}</td>
                       <td>${chip(r.status + " · " + r.phase, tone)}</td>
                       <td class="mono">${r.progress_pct}% (${r.processed_events} / ${r.total_events})</td>
                       <td class="mono">${esc(r.current_arg || "—")}</td>
@@ -1056,24 +1062,36 @@
                         </div>
                       </td>
                     </tr>`;
-                }).join("") || '<tr><td colspan="8">No hay corridas de backtest registradas todavía.</td></tr>'}
+                }).join("") || '<tr><td colspan="9">No hay corridas de backtest registradas todavía.</td></tr>'}
               </tbody>
             </table>
           </div>
         </div>
 
-        ${rep && sum.run_id ? `
+        ${rep && sum.run_id ? (() => {
+          const engVer = String(rep.engine_version || sum.engine_version || "1.0.0");
+          const excAudit = rep.excursion_audit || {};
+          const funnel = state.btFunnel || rep.funnel || {};
+          const uFunnel = funnel.unique_setups_funnel || {};
+          const eFunnel = funnel.events_funnel || {};
+          const ff = state.btFunnelFilter || {};
+          return `
           <div class="nl-card">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
               <div>
-                <h3>Informe Detallado: ${esc(sum.run_id)}</h3>
-                <p style="font-size:13px;color:var(--text-subtle);">Período: ${esc(sum.start_arg)} → ${esc(sum.end_arg)} · Verificadas ticks: <strong>${sum.verified_trades}</strong> · No verificables: <strong>${sum.unverifiable_trades}</strong> · Discontinuidades: ${sum.discontinuity_count}</p>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <h3 style="margin:0;">Informe Detallado: ${esc(sum.run_id)}</h3>
+                  ${chip("Motor V" + engVer, engVer.startsWith("1.1") ? "info" : "neutral")}
+                  ${sum.tp_method ? chip(sum.tp_method === "FIXED_4R" ? "TP Fijo 4R Neto" : sum.tp_method, "success") : ""}
+                </div>
+                <p style="font-size:13px;color:var(--text-subtle);margin-top:4px;">Período: ${esc(sum.start_arg)} → ${esc(sum.end_arg)} · Verificadas ticks: <strong>${sum.verified_trades}</strong> · No verificables: <strong>${sum.unverifiable_trades}</strong> · Discontinuidades: ${sum.discontinuity_count}</p>
               </div>
               <div class="nl-toolbar">
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/trades">CSV Ops</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/daily">CSV Días</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/monthly">CSV Meses</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/transitions">CSV Transiciones</a>
+                <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/funnel">JSON Embudo</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/json">Exportar JSON</a>
                 <a id="bt-export-visual-zip" class="bh-btn bh-btn-primary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/visual-audit.zip">Exportar auditoría visual (ZIP)</a>
               </div>
@@ -1131,11 +1149,13 @@
               const aa = tc.annotation_audit || {};
               const effR = tr.effective_rr != null ? Number(tr.effective_rr).toFixed(2) : "—";
               const planR = tr.planned_rr != null ? Number(tr.planned_rr).toFixed(2) : Number(tr.expected_rr || 0).toFixed(2);
+              const milestonesHit = Object.keys(tr.milestone_times || {}).join(", ") || "Ninguno";
+              const slJust = tr.sl_audit?.sl_justification || "";
               return `
               <div class="nl-card" id="bt-trade-replay-card" style="margin-top:12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
                   <div>
-                    <h4 style="margin:0;">Reconstrucción Histórica — Operación #${esc(tr.position_id)} (${esc(tc.symbol)} ${esc(state.btTradeChartTf)}) · ${chip(tr.direction, tr.direction === "BUY" ? "success" : "danger")} ${chip((tr.net_pnl >= 0 ? "+" : "") + fmtUsd(tr.net_pnl), tr.net_pnl >= 0 ? "success" : "danger")}</h4>
+                    <h4 style="margin:0;">Reconstrucción Histórica — Operación #${esc(tr.position_id)} (${esc(tc.symbol)} ${esc(state.btTradeChartTf)}) · ${chip("V" + esc(tc.engine_version || engVer), String(tc.engine_version || engVer).startsWith("1.1") ? "info" : "neutral")} ${chip(tr.direction, tr.direction === "BUY" ? "success" : "danger")} ${chip((tr.net_pnl >= 0 ? "+" : "") + fmtUsd(tr.net_pnl), tr.net_pnl >= 0 ? "success" : "danger")}</h4>
                     <div style="font-size:12.5px;color:var(--text-subtle);margin-top:4px;">${esc(MODALITY_LABELS[tr.modality] || tr.modality)} · Operación ${tc.trade_index || 1} de ${tc.trade_total || 1} · Apertura: <span class="mono">${esc(tr.open_time_arg || "—")}</span> · Cierre: <span class="mono">${esc(tr.close_time_arg || "—")}</span></div>
                   </div>
                   <div class="nl-toolbar">
@@ -1151,14 +1171,16 @@
                   <div class="nl-audit-item"><strong>Entrada / Salida</strong><span class="mono">${esc(tr.entry_price)} → ${esc(tr.exit_price)}</span></div>
                   <div class="nl-audit-item"><strong>SL / TP Originales</strong><span class="mono">${esc(tr.sl_initial)} / ${esc(tr.tp_initial)}</span></div>
                   <div class="nl-audit-item"><strong>RR Plan. / Efectivo</strong><span class="mono">${planR}R / ${effR}R</span></div>
-                  <div class="nl-audit-item"><strong>MFE / MAE</strong><span class="mono">${fmtUsd(tr.mfe_usd)} (${Number(tr.mfe_r || 0).toFixed(2)}R) / ${fmtUsd(tr.mae_usd)} (${Number(tr.mae_r || 0).toFixed(2)}R)</span></div>
+                  <div class="nl-audit-item"><strong>MFE / MAE (${esc(tr.excursion_coverage || tr.excursion_quality || "—")})</strong><span class="mono">${fmtUsd(tr.mfe_usd)} (${Number(tr.mfe_r || 0).toFixed(2)}R) / ${fmtUsd(tr.mae_usd)} (${Number(tr.mae_r || 0).toFixed(2)}R)</span></div>
+                  <div class="nl-audit-item"><strong>Hitos R alcanzados</strong><span class="mono">${esc(milestonesHit)}</span></div>
                   <div class="nl-audit-item"><strong>Nivel Liquidez</strong><span>${esc(aa.nivel_liquidez || "No disponible")}</span></div>
                   <div class="nl-audit-item"><strong>Barrido / Recup.</strong><span>${esc(aa.barrido || "No disponible")} · ${esc(aa.recuperacion || "No disponible")}</span></div>
-                  <div class="nl-audit-item"><strong>MSS / Ruptura · Retesteo</strong><span>${esc(aa.mss_o_ruptura || "No disponible")} · ${esc(aa.retesteo || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>Conf. M1 o ORB · Retesteo</strong><span>${esc(aa.mss_o_ruptura || "No disponible")} · ${esc(aa.retesteo || "No disponible")}</span></div>
                   <div class="nl-audit-item"><strong>Gatillo M1</strong><span>${esc(aa.gatillo || "No disponible")}</span></div>
                 </div>
                 <div class="nl-narrative-box" style="margin-bottom:12px;">
                   <strong>Motivo entrada:</strong> ${esc(tr.entry_reason || "No disponible")}<br/>
+                  ${slJust ? `<strong>SL Estructural:</strong> ${esc(slJust)}<br/>` : ""}
                   <strong>Motivo cierre (${esc(tr.close_reason || "—")}):</strong> Salida ejecutada en ${esc(tr.exit_price)} (${fmtUsd(tr.net_pnl)}, riesgo reservado ${fmtUsd(tr.risk_usd)}).
                 </div>
                 <div id="bt-trade-chart" class="nl-chart-box"></div>
@@ -1171,15 +1193,71 @@
               </div>`;
             })() : ""}
 
+            <h4>Auditoría de Excursiones MFE / MAE e Hitos R (Muestra verificada: ${excAudit.verified_sample_count || 0} / ${excAudit.total_closed || 0})</h4>
+            <p style="font-size:12.5px;color:var(--text-subtle);margin-top:-4px;">${esc(excAudit.denominator_note || "")} · Cierres &lt; 1 min: <strong>${excAudit.closed_under_60s_count || 0} (${excAudit.closed_under_60s_pct || 0}%)</strong> · MFE Prom/Med: <strong>${excAudit.mfe_r?.mean ?? "N/D"}R / ${excAudit.mfe_r?.median ?? "N/D"}R</strong> · MAE Prom/Med: <strong>${excAudit.mae_r?.mean ?? "N/D"}R / ${excAudit.mae_r?.median ?? "N/D"}R</strong></p>
+            <div class="overflow-x-auto custom-scrollbar" style="margin-bottom:16px;">
+              <table class="nl-table min-w-800">
+                <thead><tr><th>Hito Neto</th><th>Operaciones</th><th>% s/ Verificadas</th><th>% s/ Total</th><th>Tiempo Prom.</th><th>Tiempo Mediana</th></tr></thead>
+                <tbody>
+                  ${(excAudit.milestones || []).map((m) => `<tr><td class="mono"><strong>${esc(m.milestone)}</strong></td><td class="mono">${m.reached_count}</td><td class="mono">${m.pct_of_verified != null ? m.pct_of_verified + "%" : "N/D"}</td><td class="mono">${m.pct_of_total != null ? m.pct_of_total + "%" : "N/D"}</td><td class="mono">${m.mean_time_seconds != null ? fmtDur(m.mean_time_seconds) : "—"}</td><td class="mono">${m.median_time_seconds != null ? fmtDur(m.median_time_seconds) : "—"}</td></tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+
+            <h4>Embudo Estratégico y Códigos de Rechazo</h4>
+            <div class="nl-toolbar" style="margin-bottom:10px;flex-wrap:wrap;">
+              <select id="bt-f-sym" class="nl-select"><option value="">Símbolo (Todos)</option><option value="XAUUSD" ${ff.symbol === "XAUUSD" ? "selected" : ""}>XAUUSD</option><option value="NAS100" ${ff.symbol === "NAS100" ? "selected" : ""}>NAS100</option></select>
+              <select id="bt-f-mod" class="nl-select"><option value="">Modalidad (Todas)</option><option value="GOLD_LIQUIDITY_TREND" ${ff.modality === "GOLD_LIQUIDITY_TREND" ? "selected" : ""}>V1 Gold Trend</option><option value="GOLD_LIQUIDITY_FREE" ${ff.modality === "GOLD_LIQUIDITY_FREE" ? "selected" : ""}>V2 Gold Free</option><option value="NASDAQ_OPENING_RANGE" ${ff.modality === "NASDAQ_OPENING_RANGE" ? "selected" : ""}>V3 NAS100 ORB</option></select>
+              <select id="bt-f-dir" class="nl-select"><option value="">Dirección</option><option value="BUY" ${ff.direction === "BUY" ? "selected" : ""}>BUY</option><option value="SELL" ${ff.direction === "SELL" ? "selected" : ""}>SELL</option></select>
+              <input id="bt-f-rej" class="nl-input" style="max-width:210px;" placeholder="Código rechazo (ej. RR_BELOW_4)" value="${esc(ff.rejection_code || "")}"/>
+              <button id="bt-f-apply" class="bh-btn bh-btn-secondary bh-btn-small">Filtrar embudo</button>
+            </div>
+            <div class="nl-kpi-grid" style="margin-bottom:12px;">
+              <div class="nl-kpi"><div class="nl-kpi-label">Setups Únicos (Total / Ejec.)</div><div class="nl-kpi-value mono">${uFunnel.setups_total || 0} → ${uFunnel.setups_executed || 0}</div><div class="nl-kpi-sub">Barridos Oro: ${uFunnel.gold_sweeps_detected || 0} · Recup. M5: ${uFunnel.gold_reclaims_confirmed || 0} · ORB: ${uFunnel.orb_breakouts_detected || 0}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Confirmaciones &amp; Señales</div><div class="nl-kpi-value mono">${uFunnel.structural_confirmations || 0} conf.</div><div class="nl-kpi-sub">Aprobadas: ${eFunnel.signals_accepted || 0} · Rechazadas: ${eFunnel.signals_rejected || 0} · Eventos: ${eFunnel.signals_total || 0}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Órdenes y Operaciones</div><div class="nl-kpi-value mono">${eFunnel.orders_filled || 0} / ${eFunnel.orders_attempted || 0}</div><div class="nl-kpi-sub">Cerradas: ${eFunnel.positions_closed || 0} · Ganadoras: ${eFunnel.positions_won || 0}</div></div>
+            </div>
+            <div class="nl-grid-2" style="margin-bottom:16px;">
+              <div>
+                <h5>Distribución por Código de Rechazo</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Código</th><th>Total</th><th>Setups</th><th>Señales</th><th>Ejec.</th></tr></thead>
+                    <tbody>${(funnel.rejection_breakdown || []).map((rb) => `<tr><td class="mono"><strong>${esc(rb.rejection_code)}</strong></td><td class="mono">${rb.total}</td><td class="mono">${rb.setups}</td><td class="mono">${rb.signals}</td><td class="mono">${rb.execution}</td></tr>`).join("") || '<tr><td colspan="5">Sin rechazos registrados para este filtro.</td></tr>'}</tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h5>Setups Recientes Auditables</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Setup</th><th>Símbolo</th><th>Estado</th><th>Motivo / Código</th><th></th></tr></thead>
+                    <tbody>${(funnel.recent_setups || []).slice(0, 15).map((rs) => `<tr><td class="mono">${esc(rs.setup_id.slice(0, 22))}</td><td>${esc(rs.symbol)} (${esc(rs.direction || "-")})</td><td>${chip(rs.state, rs.state === "SETUP_INVALIDATED" || rs.state === "SETUP_EXPIRED" ? "warning" : "info")}</td><td class="mono">${esc(rs.rejection_code || rs.source_level_type || "—")}</td><td><button class="bh-btn bh-btn-secondary bh-btn-small bt-inspect-setup" data-sid="${esc(rs.setup_id)}">Inspeccionar</button></td></tr>`).join("") || '<tr><td colspan="5">Sin setups en este filtro.</td></tr>'}</tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            ${state.btSetupInspect ? (() => {
+              const sd = state.btSetupInspect;
+              const st = sd.setup || {};
+              let slAud = {};
+              try { slAud = JSON.parse(st.sl_justification_json || "{}"); } catch (e) {}
+              return `<div class="nl-narrative-box" style="margin-bottom:16px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;"><strong>Inspección Setup ${esc(st.setup_id)} (${esc(st.symbol)} · ${esc(st.state)})</strong><button id="bt-close-setup-inspect" class="bh-btn bh-btn-secondary bh-btn-small">Cerrar</button></div>
+                <div style="margin-top:6px;font-size:12.5px;">Nivel origen: ${esc(st.source_level_type || "—")} (${esc(st.source_level_price ?? "—")}) · Código rechazo: <span class="mono">${esc(st.rejection_code || "Ninguno")}</span> · ${slAud.sl_justification ? `SL Auditoría: ${esc(slAud.sl_justification)}` : ""}</div>
+                <div style="margin-top:6px;font-size:12px;color:var(--text-subtle);">Transiciones: ${(sd.transitions || []).map((t) => `${esc(t.to_state)} (${esc(t.reason)})`).join(" → ")}</div>
+              </div>`;
+            })() : ""}
+
             <h4>Jornadas del Período (${(rep.daily_breakdown || []).length})</h4>
             <div class="overflow-x-auto custom-scrollbar">
               <table class="nl-table min-w-800">
-                <thead><tr><th>Fecha ART</th><th>Día</th><th>Estado Jornada</th><th>Ops</th><th>Ganadoras</th><th>Perdedoras</th><th>Neto USD</th><th>Costos USD</th><th>Meta $100</th></tr></thead>
-                <tbody>${(rep.daily_breakdown || []).map((d) => `<tr><td class="mono">${esc(d.date)}</td><td>${esc(d.weekday)}</td><td>${chip(d.status, d.status === "VALIDO" ? "success" : d.status === "EXCLUIDO_DATOS_INSUFICIENTES" ? "danger" : "neutral")}</td><td class="mono">${d.trades}</td><td class="mono">${d.wins}</td><td class="mono">${d.losses}</td><td class="mono ${d.net_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(d.net_usd)}</td><td class="mono">${fmtUsd(d.costs_usd)}</td><td>${d.target_100_met ? chip("Sí", "success") : "—"}</td></tr>`).join("")}</tbody>
+                <thead><tr><th>Fecha ART</th><th>Día</th><th>Estado Jornada</th><th>Integridad</th><th>Ops</th><th>Ganadoras</th><th>Perdedoras</th><th>Neto USD</th><th>Costos USD</th><th>Meta $100</th></tr></thead>
+                <tbody>${(rep.daily_breakdown || []).map((d) => `<tr><td class="mono">${esc(d.date)}</td><td>${esc(d.weekday)}</td><td>${chip(d.status, d.status === "VALIDO" ? "success" : d.status === "EXCLUIDO_DATOS_INSUFICIENTES" ? "danger" : "neutral")}</td><td class="mono">${esc(d.integrity_status || "—")}</td><td class="mono">${d.trades}</td><td class="mono">${d.wins}</td><td class="mono">${d.losses}</td><td class="mono ${d.net_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(d.net_usd)}</td><td class="mono">${fmtUsd(d.costs_usd)}</td><td>${d.target_100_met ? chip("Sí", "success") : "—"}</td></tr>`).join("")}</tbody>
               </table>
             </div>
           </div>
-        ` : ""}
+        `; })() : ""}
       </div>
     `;
   }
@@ -1551,6 +1629,36 @@
           await fetchBacktestTradeChart(state.btSelectedRunId, state.btTradeChart.selected_trade.position_id, state.btTradeChartTf);
         }
       });
+      document.getElementById("bt-f-apply")?.addEventListener("click", async () => {
+        if (!state.btSelectedRunId) return;
+        state.btFunnelFilter = {
+          symbol: document.getElementById("bt-f-sym")?.value || "",
+          modality: document.getElementById("bt-f-mod")?.value || "",
+          direction: document.getElementById("bt-f-dir")?.value || "",
+          session: "",
+          rejection_code: document.getElementById("bt-f-rej")?.value || "",
+        };
+        const qs = new URLSearchParams(state.btFunnelFilter).toString();
+        try {
+          state.btFunnel = await api("/api/backtest/runs/" + encodeURIComponent(state.btSelectedRunId) + "/funnel?" + qs);
+          const slot = document.getElementById("nl-screen-root");
+          if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
+        } catch (err) { toast(err.message, "error"); }
+      });
+      document.querySelectorAll(".bt-inspect-setup").forEach((b) => b.addEventListener("click", async () => {
+        const sid = b.getAttribute("data-sid");
+        if (!sid || !state.btSelectedRunId) return;
+        try {
+          state.btSetupInspect = await api("/api/backtest/runs/" + encodeURIComponent(state.btSelectedRunId) + "/setups/" + encodeURIComponent(sid));
+          const slot = document.getElementById("nl-screen-root");
+          if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
+        } catch (err) { toast(err.message, "error"); }
+      }));
+      document.getElementById("bt-close-setup-inspect")?.addEventListener("click", () => {
+        state.btSetupInspect = null;
+        const slot = document.getElementById("nl-screen-root");
+        if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
+      });
     }
   }
 
@@ -1632,6 +1740,8 @@
     try {
       state.btSelectedRunId = runId;
       state.btTradeChart = null;
+      state.btFunnel = null;
+      state.btSetupInspect = null;
       state.btReport = await api("/api/backtest/runs/" + encodeURIComponent(runId));
       const slot = document.getElementById("nl-screen-root");
       if (slot && state.screen === "backtest") {

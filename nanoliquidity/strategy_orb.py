@@ -8,8 +8,9 @@ from datetime import datetime
 from typing import Any
 
 from .clock import Clock, RealClock
+from .liquidity import detect_pivots
 from .market_data import check_interval_completeness
-from .models import Bar, LevelStatus, LiquidityLevel, SetupState, Side
+from .models import Bar, ENGINE_VERSION, LevelStatus, LiquidityLevel, Pivot, RejectionCode, SetupState, Side
 from .time_utils import TZ_NY, UTC, session_window_utc, us_observed_holiday
 
 
@@ -43,6 +44,7 @@ class ORBTransition:
     candles: list[dict[str, Any]]
     prices: dict[str, Any]
     decision_data: dict[str, Any]
+    rejection_code: str = ""
 
 
 @dataclass
@@ -57,13 +59,19 @@ class ORBSetup:
     or_low: float
     breakout_bar: Bar
     retest_deadline_utc: int
+    retest_start_utc: int = 0
     retest_extreme: float | None = None
     retest_touched: bool = False
     trigger_bar: Bar | None = None
     sl_price: float | None = None
+    structural_pivot_used: float | None = None
+    structural_pivot_time: int | None = None
+    sl_before_margin: float | None = None
+    sl_audit: dict[str, Any] = field(default_factory=dict)
     shared_key: str = ""
     human_status: str = ""
     invalid_reason: str = ""
+    rejection_code: str = ""
     last_processed_m5_time: int = 0
     last_processed_m1_time: int = 0
     created_utc: str = ""
@@ -87,6 +95,9 @@ class ORBSignal:
     sl_price: float
     session_name: str
     human_reason: str
+    sl_audit: dict[str, Any] = field(default_factory=dict)
+    structural_pivot_used: float | None = None
+    sl_before_margin: float | None = None
 
 
 class NasdaqORBEngine:
@@ -100,11 +111,93 @@ class NasdaqORBEngine:
         self.consumed_breakout_bars: set[tuple[str, str, int]] = set()
         self.last_m5_time: int = 0
 
-    def _sl_price(self, direction: Side, retest_extreme: float, tick_size: float) -> float:
-        buf = int(self.cfg["execution"]["sl_buffer_ticks"]) * tick_size
-        raw = retest_extreme - buf if direction == Side.BUY else retest_extreme + buf
-        steps = round(raw / tick_size)
-        return round(steps * tick_size, 8)
+    def _compute_structural_sl(
+        self,
+        direction: Side,
+        retest_extreme: float,
+        entry_close: float,
+        or_start_utc: int,
+        m5_pivots: list[Pivot],
+        trigger_close_utc: int,
+        tick_size: float,
+        observed_spread_px: float = 0.0,
+    ) -> tuple[float, float | None, int | None, float, dict[str, Any]]:
+        """Calcula SL estructural comparando extremo del retesteo vs pivote M5 (2+2) confirmado posterior al inicio del rango."""
+        piv_kind = "LOW" if direction == Side.BUY else "HIGH"
+        valid_pivs = [
+            p
+            for p in m5_pivots
+            if p.kind == piv_kind
+            and p.confirmed_at_utc <= trigger_close_utc
+            and p.bar_open_time >= or_start_utc
+            and ((p.price < entry_close) if direction == Side.BUY else (p.price > entry_close))
+        ]
+        struct_piv = valid_pivs[-1] if valid_pivs else None
+        struct_px = struct_piv.price if struct_piv else None
+        struct_tm = struct_piv.bar_open_time if struct_piv else None
+
+        if struct_px is not None:
+            sl_before = min(retest_extreme, struct_px) if direction == Side.BUY else max(retest_extreme, struct_px)
+        else:
+            sl_before = retest_extreme
+
+        buf_ticks = int(self.cfg["execution"]["sl_buffer_ticks"])
+        buf_px = buf_ticks * tick_size
+        spread_adj = max(0.0, float(observed_spread_px)) if direction == Side.SELL else 0.0
+        margin_applied = buf_px + spread_adj
+        raw = (sl_before - margin_applied) if direction == Side.BUY else (sl_before + margin_applied)
+        steps = round(raw / tick_size) if tick_size > 0 else raw
+        sl_final = round((steps * tick_size) if tick_size > 0 else raw, 8)
+        dist_pts = round(abs(entry_close - sl_final), 6)
+
+        audit = {
+            "basis": "ORB_STRUCTURAL_CONSERVATIVE",
+            "retest_extreme": retest_extreme,
+            "structural_pivot_used": struct_px,
+            "structural_pivot_time": struct_tm,
+            "sl_before_margin": sl_before,
+            "buffer_ticks": buf_ticks,
+            "spread_added": round(spread_adj, 6),
+            "margin_applied": round(margin_applied, 6),
+            "sl_final": sl_final,
+            "sl_distance_pts": dist_pts,
+            "sl_justification": (
+                f"Más conservador entre extremo de retesteo ({retest_extreme})"
+                + (f" y pivote M5 2+2 ({struct_px})" if struct_px is not None else " (sin pivote M5 posterior previo)")
+                + f" + margen {round(margin_applied, 4)}"
+            ),
+        }
+        return sl_final, struct_px, struct_tm, sl_before, audit
+
+    def _update_nas100_level_lifecycle(self, levels: list[LiquidityLevel], m5: Bar, tick_size: float) -> None:
+        """Actualiza estado de niveles externos NAS100 cuando el precio los toca o consume causalmente."""
+        for lvl in levels:
+            if lvl.symbol != "NAS100" or lvl.available_from_utc > m5.open_time:
+                continue
+            if lvl.status not in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED, LevelStatus.REACHED, LevelStatus.SWEPT):
+                continue
+            if lvl.direction_side == "HIGH":
+                if m5.close >= lvl.price + tick_size - 1e-12:
+                    lvl.status = LevelStatus.CONSUMED
+                    lvl.consumed_at_utc = m5.close_time
+                    lvl.invalidation_reason = "CONSUMED_BY_M5_CLOSE"
+                elif m5.high >= lvl.price + tick_size - 1e-12:
+                    lvl.status = LevelStatus.SWEPT
+                    lvl.swept_at_utc = m5.close_time
+                elif m5.high >= lvl.price - tick_size:
+                    lvl.status = LevelStatus.TOUCHED
+                    lvl.reached_at_utc = m5.close_time
+            else:
+                if m5.close <= lvl.price - tick_size + 1e-12:
+                    lvl.status = LevelStatus.CONSUMED
+                    lvl.consumed_at_utc = m5.close_time
+                    lvl.invalidation_reason = "CONSUMED_BY_M5_CLOSE"
+                elif m5.low <= lvl.price - tick_size + 1e-12:
+                    lvl.status = LevelStatus.SWEPT
+                    lvl.swept_at_utc = m5.close_time
+                elif m5.low <= lvl.price + tick_size:
+                    lvl.status = LevelStatus.TOUCHED
+                    lvl.reached_at_utc = m5.close_time
 
     def _transition(
         self,
@@ -114,8 +207,11 @@ class NasdaqORBEngine:
         candles: list[Bar] | None = None,
         prices: dict[str, Any] | None = None,
         decision_data: dict[str, Any] | None = None,
+        rejection_code: str = "",
     ) -> ORBTransition:
         now_iso = self.clock.iso_now()
+        if rejection_code:
+            setup.rejection_code = rejection_code
         tr = ORBTransition(
             ts_utc=now_iso,
             symbol=setup.symbol,
@@ -138,6 +234,7 @@ class NasdaqORBEngine:
             ],
             prices=prices or {},
             decision_data=decision_data or {},
+            rejection_code=rejection_code,
         )
         setup.state = new_state
         setup.human_status = reason
@@ -291,14 +388,25 @@ class NasdaqORBEngine:
         tick_size: float,
         now_utc: int,
         holiday_events_today: list[str] | None = None,
+        observed_spread_px: float = 0.0,
     ) -> tuple[OpeningRangeState, list[ORBSignal], list[ORBTransition]]:
-        """Evalúa el Opening Range, rompimientos M5, retesteos obligatorios y gatillos M1."""
+        """Evalúa el Opening Range, ciclo de niveles externos, rompimientos M5, retesteos obligatorios y SL estructural."""
         or_state = self.evaluate_opening_range(m1_bars, now_utc, holiday_events_today=holiday_events_today)
         transitions: list[ORBTransition] = []
         signals: list[ORBSignal] = []
 
         retest_win_sec = int(self.cfg["strategy_orb"]["retest_window_minutes"]) * 60
         retest_tol = int(self.cfg["execution"]["retest_tolerance_ticks"]) * tick_size
+
+        closed_m5 = [b for b in sorted(m5_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+        closed_m1 = [b for b in sorted(m1_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+
+        # Actualizar ciclo de vida de niveles NAS100 con velas M5 cerradas recientes antes del retorno temprano
+        if closed_m5:
+            last_lvl_check = max(self.last_m5_time, closed_m5[-1].open_time - 3600)
+            for b5 in closed_m5:
+                if b5.open_time > last_lvl_check:
+                    self._update_nas100_level_lifecycle(levels, b5, tick_size)
 
         # Expirar cualquier setup activo si terminó la ventana operativa de las 11:00 NY
         if now_utc > or_state.entry_end_utc:
@@ -314,6 +422,7 @@ class NasdaqORBEngine:
                             setup,
                             SetupState.SETUP_EXPIRED,
                             "Setup ORB expirado al finalizar la ventana de entradas (11:00 America/New_York).",
+                            rejection_code=RejectionCode.CONFIRMATION_TIMEOUT.value,
                         )
                     )
             return or_state, signals, transitions
@@ -322,8 +431,7 @@ class NasdaqORBEngine:
             return or_state, signals, transitions
         assert or_state.or_high is not None and or_state.or_low is not None
 
-        closed_m5 = [b for b in sorted(m5_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
-        closed_m1 = [b for b in sorted(m1_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+        m5_pivots = detect_pivots(closed_m5, left=2, right=2, as_of_utc=now_utc)
 
         # Solo velas M5 dentro de la ventana operativa [09:45, 11:00]
         win_m5 = [b for b in closed_m5 if b.open_time >= or_state.end_utc and b.close_time <= or_state.entry_end_utc]
@@ -356,12 +464,12 @@ class NasdaqORBEngine:
                                 f"Setup ORB invalidado: vela M5 cerró nuevamente dentro del Opening Range ({m5.close}).",
                                 candles=[m5],
                                 prices={"m5_close": m5.close, "or_high": or_state.or_high, "or_low": or_state.or_low},
+                                rejection_code=RejectionCode.STRUCTURE_NOT_CONFIRMED.value,
                             )
                         )
 
             # 2) Detectar nuevos rompimientos M5 (no repetir órdenes sobre el mismo rompimiento)
             if m5 in scan_m5:
-                # Verificar si ya existe un setup activo esperando retesteo para esta misma dirección en curso
                 active_same_dir = any(
                     s.operational_date == or_state.operational_date
                     and s.state in (SetupState.WAITING_RETEST, SetupState.RETEST_DETECTED, SetupState.WAITING_TRIGGER)
@@ -396,6 +504,7 @@ class NasdaqORBEngine:
                                 or_low=or_state.or_low,
                                 breakout_bar=m5,
                                 retest_deadline_utc=min(m5.close_time + retest_win_sec, or_state.entry_end_utc),
+                                retest_start_utc=m5.close_time,
                                 shared_key=shared_key,
                                 last_processed_m5_time=m5.open_time,
                                 last_processed_m1_time=m5.close_time - 60,
@@ -409,6 +518,7 @@ class NasdaqORBEngine:
                                     f"Rompimiento M5 {direction.value} del Opening Range ({level_val}) confirmado con cierre {m5.close}. Esperando retesteo obligatorio dentro de 15 minutos.",
                                     candles=[m5],
                                     prices={"breakout_close": m5.close, "breakout_level": level_val},
+                                    decision_data={"retest_start_utc": m5.close_time, "engine_version": ENGINE_VERSION},
                                 )
                             )
                             self.active_setups[setup_id] = setup
@@ -416,7 +526,7 @@ class NasdaqORBEngine:
         if win_m5:
             self.last_m5_time = max(self.last_m5_time, win_m5[-1].open_time)
 
-        # 3) Procesar velas M1 para retesteo y gatillo dentro de la ventana
+        # 3) Procesar velas M1 para retesteo completo y SL estructural dentro de la ventana
         for setup in list(self.active_setups.values()):
             if setup.operational_date != or_state.operational_date:
                 continue
@@ -433,15 +543,18 @@ class NasdaqORBEngine:
 
             for m1 in in_win_m1:
                 setup.last_processed_m1_time = m1.open_time
-                if setup.state in (SetupState.SETUP_INVALIDATED, SetupState.SETUP_EXPIRED, SetupState.READY_TO_EXECUTE):
+                if setup.state in (SetupState.SETUP_INVALIDATED, SetupState.SETUP_EXPIRED, SetupState.VALIDATING_TRADE, SetupState.READY_TO_EXECUTE):
                     break
 
-                # Verificar si alcanzó la liquidez objetivo antes del gatillo
+                # Verificar si alcanzó la liquidez objetivo antes del gatillo (consumiendo dicho nivel)
                 target = self._nearest_target_price(setup.direction, setup.breakout_level, levels, m1.close_time)
                 if target is not None:
                     if (setup.direction == Side.BUY and m1.high >= target.price) or (
                         setup.direction == Side.SELL and m1.low <= target.price
                     ):
+                        target.status = LevelStatus.CONSUMED
+                        target.consumed_at_utc = m1.close_time
+                        target.invalidation_reason = "REACHED_BEFORE_ORB_TRIGGER"
                         setup.invalid_reason = "OBJETIVO_ALCANZADO_ANTES_DE_ENTRAR"
                         transitions.append(
                             self._transition(
@@ -450,11 +563,12 @@ class NasdaqORBEngine:
                                 f"Setup ORB invalidado: el precio alcanzó el objetivo {target.level_type} ({target.price}) antes de completar el retesteo.",
                                 candles=[m1],
                                 prices={"target_price": target.price},
+                                rejection_code=RejectionCode.INSUFFICIENT_TARGET_SPACE.value,
                             )
                         )
                         break
 
-                # Actualizar extremo del retesteo (desde el cierre M5 del rompimiento en adelante)
+                # Actualizar extremo completo del retesteo (desde breakout_bar.close_time hasta la vela de gatillo inclusive)
                 if setup.direction == Side.BUY:
                     setup.retest_extreme = m1.low if setup.retest_extreme is None else min(setup.retest_extreme, m1.low)
                     touched = m1.low <= setup.breakout_level + retest_tol
@@ -470,11 +584,24 @@ class NasdaqORBEngine:
                 if setup.retest_touched and closed_ok:
                     setup.trigger_bar = m1
                     assert setup.retest_extreme is not None
-                    setup.sl_price = self._sl_price(setup.direction, setup.retest_extreme, tick_size)
-                    # Verificar validez estructural básica del SL respecto a la entrada
-                    sl_valid = (
-                        setup.sl_price < m1.close if setup.direction == Side.BUY else setup.sl_price > m1.close
+                    spread_est = observed_spread_px if observed_spread_px > 0 else (max(0, int(m1.spread)) * tick_size)
+                    sl_final, piv_used, piv_tm, sl_before, sl_audit = self._compute_structural_sl(
+                        direction=setup.direction,
+                        retest_extreme=setup.retest_extreme,
+                        entry_close=m1.close,
+                        or_start_utc=or_state.start_utc,
+                        m5_pivots=m5_pivots,
+                        trigger_close_utc=m1.close_time,
+                        tick_size=tick_size,
+                        observed_spread_px=spread_est,
                     )
+                    setup.sl_price = sl_final
+                    setup.structural_pivot_used = piv_used
+                    setup.structural_pivot_time = piv_tm
+                    setup.sl_before_margin = sl_before
+                    setup.sl_audit = sl_audit
+
+                    sl_valid = (sl_final < m1.close) if setup.direction == Side.BUY else (sl_final > m1.close)
                     if not sl_valid:
                         setup.invalid_reason = "SL_INVALIDO"
                         transitions.append(
@@ -483,6 +610,7 @@ class NasdaqORBEngine:
                                 SetupState.SETUP_INVALIDATED,
                                 "Setup ORB invalidado: SL estructural inválido respecto al cierre de gatillo.",
                                 candles=[m1],
+                                rejection_code=RejectionCode.EXECUTION_ERROR.value,
                             )
                         )
                         break
@@ -491,9 +619,10 @@ class NasdaqORBEngine:
                         self._transition(
                             setup,
                             SetupState.VALIDATING_TRADE,
-                            f"Retesteo y gatillo M1 confirmados sobre {setup.breakout_level} (cierre {m1.close}, SL {setup.sl_price}). Validando RR neto >= 4R y riesgo.",
+                            f"Retesteo completo y gatillo M1 confirmados sobre {setup.breakout_level} (cierre {m1.close}, SL estructural {sl_final}). Validando TP fijo 4R y riesgo.",
                             candles=[m1],
-                            prices={"trigger_close": m1.close, "sl": setup.sl_price, "retest_extreme": setup.retest_extreme},
+                            prices={"trigger_close": m1.close, "sl": sl_final, "retest_extreme": setup.retest_extreme},
+                            decision_data={"sl_audit": sl_audit, "engine_version": ENGINE_VERSION},
                         )
                     )
                     signals.append(
@@ -509,12 +638,17 @@ class NasdaqORBEngine:
                             breakout_bar=setup.breakout_bar,
                             retest_extreme=setup.retest_extreme,
                             trigger_bar=m1,
-                            sl_price=setup.sl_price,
+                            sl_price=sl_final,
                             session_name="NUEVA_YORK_ORB",
                             human_reason=(
                                 f"ORB {setup.direction.value}: rompimiento M5 de {'ORH' if setup.direction == Side.BUY else 'ORL'} "
-                                f"({setup.breakout_level}), retesteo con extremo en {setup.retest_extreme} y gatillo M1 en {m1.close}."
+                                f"({setup.breakout_level}), retesteo completo (extremo {setup.retest_extreme}"
+                                + (f", pivote M5 {piv_used}" if piv_used is not None else "")
+                                + f") y gatillo M1 en {m1.close}."
                             ),
+                            sl_audit=sl_audit,
+                            structural_pivot_used=piv_used,
+                            sl_before_margin=sl_before,
                         )
                     )
                     break
@@ -546,6 +680,7 @@ class NasdaqORBEngine:
                         setup,
                         SetupState.SETUP_EXPIRED,
                         "Setup ORB expirado: venció la ventana de 15 minutos sin retesteo y gatillo M1 confirmado.",
+                        rejection_code=RejectionCode.CONFIRMATION_TIMEOUT.value,
                     )
                 )
 

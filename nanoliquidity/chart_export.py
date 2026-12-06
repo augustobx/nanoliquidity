@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import zipfile
@@ -14,6 +15,7 @@ matplotlib.use("Agg")
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
+from .accounting import AccountingService
 from .backtest import BacktestStore, _resolve_run_files, get_backtest_trade_chart, load_backtest_report
 from .db import Database
 from .history_downloader import HistoryWarehouse
@@ -90,12 +92,13 @@ def render_trade_png(
     ax.yaxis.set_label_position("right")
 
     # Encabezado superior completo (tema claro, texto negro)
+    eng_ver = str(chart_payload.get("engine_version") or trade.get("engine_version") or "1.0.0")
     pnl_sign = "+" if net_pnl >= 0 else ""
     tf_title = "Contexto General y Liquidez (M15)" if timeframe == "M15" else "Precisión Entrada / SL / TP / Salida (M1)"
     fig.text(
         0.055,
         0.955,
-        f"NanoLiquidity V1.0 — Operación #{pid} | {sym} {timeframe} | {mod} | {direction}",
+        f"NanoLiquidity V{eng_ver} — Operación #{pid} | {sym} {timeframe} | {mod} | {direction}",
         fontsize=13,
         fontweight="bold",
         color="#0F172A",
@@ -229,7 +232,12 @@ def render_trade_png(
         if sel_setup.get("reclaim_bar_time") and t_min <= int(sel_setup["reclaim_bar_time"]) <= t_max:
             ann_list.append((int(sel_setup["reclaim_bar_time"]), "Recup.", "#0284C7", -1 if direction == "BUY" else 1))
         if sel_setup.get("mss_bar_time") and t_min <= int(sel_setup["mss_bar_time"]) <= t_max:
-            lbl_m = "Ruptura ORB" if sel_setup.get("engine_type") == "MOTOR_B_ORB" else "MSS"
+            if sel_setup.get("engine_type") == "MOTOR_B_ORB":
+                lbl_m = "Ruptura ORB"
+            elif eng_ver.startswith("1.1"):
+                lbl_m = "Conf. M1 (2+2)"
+            else:
+                lbl_m = "MSS"
             ann_list.append((int(sel_setup["mss_bar_time"]), lbl_m, "#7C3AED", 1 if direction == "BUY" else -1))
         retest_ts = sel_setup.get("retest_bar_time") or sel_setup.get("derived_retest_ts")
         if retest_ts and t_min <= int(retest_ts) <= t_max:
@@ -265,6 +273,22 @@ def render_trade_png(
         ax.scatter([x_out], [exit_px], color="#059669" if net_pnl >= 0 else "#DC2626", s=52, marker="o", zorder=9)
         ax.text(x_out + 0.4, exit_px, f" SALIDA {round(exit_px, digits)}", color="#0F172A", fontsize=8.0, fontweight="bold", va="center", bbox=dict(boxstyle="round,pad=0.15", facecolor="#F8FAFC", edgecolor="#64748B"), zorder=9)
 
+        # Puntos MFE y MAE reales si están dentro de la ventana temporal
+        if trade.get("mfe_price") is not None and trade.get("mfe_ts_utc") is not None:
+            mfe_t = int(float(trade["mfe_ts_utc"]))
+            if t_min <= mfe_t <= t_max:
+                x_mfe = _index_bar_pos(bars, mfe_t)
+                mfe_p = float(trade["mfe_price"])
+                ax.scatter([x_mfe], [mfe_p], color="#059669", s=42, marker="*", zorder=9)
+                ax.text(x_mfe, mfe_p, f" MFE {mfe_r:.2f}R", color="#059669", fontsize=7.5, fontweight="bold", va="bottom", zorder=9)
+        if trade.get("mae_price") is not None and trade.get("mae_ts_utc") is not None:
+            mae_t = int(float(trade["mae_ts_utc"]))
+            if t_min <= mae_t <= t_max:
+                x_mae = _index_bar_pos(bars, mae_t)
+                mae_p = float(trade["mae_price"])
+                ax.scatter([x_mae], [mae_p], color="#B91C1C", s=42, marker="*", zorder=9)
+                ax.text(x_mae, mae_p, f" MAE {mae_r:.2f}R", color="#B91C1C", fontsize=7.5, fontweight="bold", va="top", zorder=9)
+
         pad_y = (view_max - view_min) * 0.12 or 1.0
         ax.set_ylim(view_min - pad_y, view_max + pad_y)
         ax.set_xlim(-1.5, n + 1.5)
@@ -296,17 +320,29 @@ def build_visual_audit_zip(
     store: BacktestStore,
     run_id: str,
 ) -> tuple[str, bytes]:
-    """Genera ZIP completo de auditoría visual sin re-ejecutar el backtest."""
+    """Genera ZIP completo de auditoría técnica y visual sin re-ejecutar el backtest ni exponer credenciales."""
     rep = load_backtest_report(store, run_id)
     row = store.get_run(run_id)
     if row is None:
         raise FileNotFoundError(f"Corrida no encontrada: {run_id}")
 
     _, dp = _resolve_run_files(store, row)
-    run_db = Database(dp)
+    run_db = Database(dp, read_only=True)
     signals = run_db.query_all("SELECT * FROM signals ORDER BY rowid ASC")
     transitions = run_db.query_all("SELECT * FROM setup_transitions ORDER BY id ASC")
+    setups = run_db.query_all("SELECT * FROM setups ORDER BY created_utc ASC")
+    deals = run_db.query_all("SELECT * FROM deals ORDER BY deal_time_utc ASC, deal_ticket ASC")
+    attempts = run_db.query_all("SELECT * FROM execution_attempts ORDER BY rowid ASC")
     trades = rep.get("trades") or []
+
+    eng_ver = str(rep.get("engine_version") or (rep.get("summary") or {}).get("engine_version") or row.get("engine_version") or "1.0.0")
+    funnel_obj = rep.get("funnel") or AccountingService.compute_funnel_report(run_db, engine_version=eng_ver)
+    exc_audit = rep.get("excursion_audit") or AccountingService.compute_excursion_audit(trades)
+
+    cfg_obj = rep.get("config") or row.get("config") or {}
+    cfg_hash = hashlib.sha256(json.dumps(cfg_obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    code_manifest = rep.get("code_manifest") or row.get("code_manifest") or {}
+    cov_snap = row.get("coverage_snapshot") or {}
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -320,15 +356,18 @@ def build_visual_audit_zip(
             zf.writestr(f"{folder}/op_{pid}_M15.png", render_trade_png(ch_m15, "M15"))
             zf.writestr(f"{folder}/op_{pid}_M1.png", render_trade_png(ch_m1, "M1"))
 
-        # 2) CSV de operaciones
+        # 2) CSV de operaciones enriquecido
         csv_buf = io.StringIO()
         cols = [
-            "position_id", "modality", "symbol", "direction", "volume",
+            "position_id", "engine_version", "modality", "symbol", "direction", "volume",
             "requested_entry", "entry_price", "exit_price", "sl_initial", "tp_initial",
             "expected_rr", "fill_rr", "risk_usd", "gross_pnl", "commission_total",
             "swap_total", "fee_total", "net_pnl", "mfe_usd", "mae_usd", "mfe_r", "mae_r",
-            "close_reason", "entry_reason", "session_name", "verification_status",
+            "mfe_price", "mae_price", "mfe_ts_utc", "mae_ts_utc", "excursion_coverage",
+            "closed_under_60s", "close_reason", "entry_reason", "session_name", "verification_status",
             "open_time_utc", "open_time_arg", "close_time_utc", "close_time_arg", "duration_seconds",
+            "signal_time_msc", "request_time_msc", "broker_arrival_time_msc", "fill_time_msc",
+            "sl_tp_active_from_msc", "close_time_msc",
         ]
         writer = csv.DictWriter(csv_buf, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
@@ -336,12 +375,25 @@ def build_visual_audit_zip(
             writer.writerow(tr)
         zf.writestr("operaciones.csv", csv_buf.getvalue().encode("utf-8-sig"))
 
-        # 3) JSON de señales y decisiones
+        # 3) CSV de deals históricos
+        deals_buf = io.StringIO()
+        deal_cols = list(deals[0].keys()) if deals else ["deal_ticket", "order_ticket", "position_id", "modality", "symbol", "entry_type", "volume", "price", "profit", "commission", "swap", "net_pnl", "deal_time_utc"]
+        d_writer = csv.DictWriter(deals_buf, fieldnames=deal_cols, extrasaction="ignore")
+        d_writer.writeheader()
+        for d in deals:
+            d_writer.writerow(d)
+        zf.writestr("deals.csv", deals_buf.getvalue().encode("utf-8-sig"))
+
+        # 4) Setups y ciclo de vida completo
+        zf.writestr("setups.json", json.dumps({"run_id": run_id, "engine_version": eng_ver, "setups_count": len(setups), "setups": setups}, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+
+        # 5) Señales, transiciones y motivos estructurados de rechazo
         zf.writestr(
             "senales_y_decisiones.json",
             json.dumps(
                 {
                     "run_id": run_id,
+                    "engine_version": eng_ver,
                     "signals_count": len(signals),
                     "transitions_count": len(transitions),
                     "signals": signals,
@@ -353,11 +405,34 @@ def build_visual_audit_zip(
             ).encode("utf-8"),
         )
 
-        # 4) Resumen estadístico del backtest
+        # 6) Embudo estratégico + códigos de rechazo
+        zf.writestr("embudo_estrategico.json", json.dumps(funnel_obj, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+        zf.writestr(
+            "rechazos_y_motivos.json",
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "engine_version": eng_ver,
+                    "rejection_breakdown": funnel_obj.get("rejection_breakdown") or [],
+                    "rejected_signals": [s for s in signals if int(s.get("accepted") or 0) == 0],
+                    "rejected_setups": [s for s in setups if s.get("state") in ("SETUP_INVALIDATED", "SETUP_EXPIRED")],
+                    "rejected_attempts": [a for a in attempts if str(a.get("state") or "") in ("REJECTED", "REJECTED_CHECK")],
+                },
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ).encode("utf-8"),
+        )
+
+        # 7) Auditoría de excursiones (0.5R..4R, <60s, SL distances)
+        zf.writestr("auditoria_excursiones.json", json.dumps(exc_audit, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+
+        # 8) Resumen estadístico del backtest
         zf.writestr(
             "resumen_estadistico.json",
             json.dumps(
                 {
+                    "engine_version": eng_ver,
                     "summary": rep.get("summary") or {},
                     "by_modality": rep.get("by_modality") or {},
                     "by_symbol": rep.get("by_symbol") or {},
@@ -371,10 +446,36 @@ def build_visual_audit_zip(
             ).encode("utf-8"),
         )
 
-        # 5) Configuración utilizada
-        zf.writestr(
-            "configuracion.json",
-            json.dumps(rep.get("config") or row.get("config") or {}, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
-        )
+        # 9) Configuración y metadatos completos de auditoría (sin credenciales ni secretos)
+        zf.writestr("configuracion.json", json.dumps(cfg_obj, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+        meta_audit = {
+            "run_id": run_id,
+            "engine_version": eng_ver,
+            "git_commit": code_manifest.get("git_commit"),
+            "module_hashes": code_manifest.get("module_hashes") or {},
+            "config_hash": cfg_hash,
+            "dataset_window": {
+                "start_utc": cfg_obj.get("start_utc"),
+                "end_utc": cfg_obj.get("end_utc"),
+                "warmup_start_utc": row.get("warmup_start_utc"),
+            },
+            "virtual_broker_params": {
+                "initial_capital_usd": cfg_obj.get("initial_capital_usd"),
+                "latency_ms": cfg_obj.get("latency_ms"),
+                "extra_slippage_ticks": cfg_obj.get("extra_slippage_ticks"),
+                "commission_round_trip_per_lot": cfg_obj.get("commission_round_trip_per_lot"),
+                "use_ticks_if_available": cfg_obj.get("use_ticks_if_available"),
+            },
+            "integrity_report": {
+                "day_classification_summary": (rep.get("summary") or {}).get("day_classification_summary") or {},
+                "discontinuities_count": len(rep.get("discontinuities") or []),
+                "coverage_snapshot": cov_snap,
+            },
+            "execution_limitations": [
+                "Especificaciones y swaps actuales del broker Pepperstone usadas como aproximación si no existe historial contractual por fecha.",
+                "Sin credenciales, contraseñas ni tokens en este paquete de auditoría.",
+            ],
+        }
+        zf.writestr("metadatos_auditoria.json", json.dumps(meta_audit, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
 
     return f"auditoria_visual_{run_id}.zip", out.getvalue()

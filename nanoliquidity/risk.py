@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import math
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any
 
 from .clock import Clock, RealClock
 from .db import Database
-from .models import LevelStatus, LiquidityLevel, ModalityId, QuoteTick, Side, SymbolSpec
+from .models import LevelStatus, LiquidityLevel, ModalityId, QuoteTick, RejectionCode, Side, SymbolSpec
 from .mt5_gateway import MT5Gateway
 from .time_utils import UTC, arg_day_bounds
 
@@ -86,6 +86,71 @@ class TradePlan:
     spread_ticks: float
     margin_required_usd: float
     swap_is_estimate: bool
+    rejection_code: str = ""
+    available_liquidity_rr: float = 0.0
+    tp_method: str = "FIXED_4R"
+    tp_limit_price: float | None = None
+    swap_usd: float = 0.0
+    sl_before_margin: float | None = None
+    sl_audit: dict[str, Any] = field(default_factory=dict)
+
+
+def _solve_fixed_rr_tp_price(
+    *,
+    gw: MT5Gateway,
+    spec: SymbolSpec,
+    order_type: int,
+    is_buy: bool,
+    volume: float,
+    base_entry: float,
+    target_rr: float,
+    reserved_risk_usd: float,
+    commission_usd: float,
+    swap_est_usd: float,
+) -> float | None:
+    """Calcula el precio TP normalizado exacto que garantiza >= target_rr R neto."""
+    tick = spec.trade_tick_size
+    if tick <= 0 or volume <= 0:
+        return None
+    tv_p = spec.trade_tick_value_profit if spec.trade_tick_value_profit > 0 else spec.trade_tick_value
+    if tv_p <= 0:
+        return None
+
+    needed_gross = (target_rr * reserved_risk_usd) + commission_usd + swap_est_usd
+    needed_ticks = math.ceil(needed_gross / (tv_p * volume))
+    if needed_ticks < 1:
+        needed_ticks = 1
+    raw_tp = base_entry + (needed_ticks * tick if is_buy else -needed_ticks * tick)
+    tp_cand = round(snap_price(raw_tp, tick, up=is_buy), spec.digits)
+
+    def net_at(px: float) -> float | None:
+        g = gw.calc_profit(order_type, spec.broker_symbol, volume, base_entry, px)
+        if g is None or not math.isfinite(g):
+            return None
+        return g - commission_usd - swap_est_usd
+
+    target_net = (target_rr * reserved_risk_usd) - 1e-6
+    # Ajustar hacia arriba si falta algún redondeo del broker
+    for _ in range(12):
+        nv = net_at(tp_cand)
+        if nv is None:
+            return None
+        if nv >= target_net:
+            break
+        tp_cand = round(tp_cand + (tick if is_buy else -tick), spec.digits)
+
+    # Ajustar hacia abajo 1 tick mientras siga cumpliendo target_rr para fijar exactamente el 4R más cercano
+    for _ in range(4):
+        step_back = round(tp_cand - (tick if is_buy else -tick), spec.digits)
+        if (is_buy and step_back <= base_entry) or ((not is_buy) and step_back >= base_entry):
+            break
+        nv_back = net_at(step_back)
+        if nv_back is not None and nv_back >= target_net:
+            tp_cand = step_back
+        else:
+            break
+
+    return tp_cand
 
 
 def evaluate_trade_plan(
@@ -99,11 +164,13 @@ def evaluate_trade_plan(
     free_margin_usd: float,
     risk_budget_for_trade_usd: float,
     now_utc: int,
+    sl_audit: dict[str, Any] | None = None,
 ) -> TradePlan:
-    """Evalúa viabilidad económica, lotaje, target de liquidez real y RR neto mínimo 4R."""
+    """Evalúa viabilidad económica, lotaje, espacio hacia liquidez real y fija TP operativo exacto en 4R neto."""
     ex_cfg = cfg["execution"]
     risk_cfg = cfg["risk"]
     min_rr = float(risk_cfg["min_net_rr"])
+    target_rr = float(risk_cfg.get("fixed_target_rr", min_rr))
     tick = spec.trade_tick_size
 
     is_buy = direction == Side.BUY
@@ -112,8 +179,16 @@ def evaluate_trade_plan(
     sl_price = snap_price(sl_price_raw, tick, up=not is_buy)
     spread = quote.ask - quote.bid
     spread_ticks = round(spread / tick, 2) if tick > 0 else 0.0
+    audit_dict = dict(sl_audit or {})
 
-    def reject(msg: str, target: LiquidityLevel | None = None, tp_p: float = 0.0) -> TradePlan:
+    def reject(
+        msg: str,
+        code: RejectionCode,
+        target: LiquidityLevel | None = None,
+        tp_p: float = 0.0,
+        avail_rr: float = 0.0,
+        tp_lim: float | None = None,
+    ) -> TradePlan:
         return TradePlan(
             approved=False,
             reason=msg,
@@ -135,43 +210,61 @@ def evaluate_trade_plan(
             spread_ticks=spread_ticks,
             margin_required_usd=0.0,
             swap_is_estimate=False,
+            rejection_code=code.value,
+            available_liquidity_rr=avail_rr,
+            tp_method="FIXED_4R",
+            tp_limit_price=tp_lim,
+            swap_usd=0.0,
+            sl_before_margin=audit_dict.get("sl_before_margin"),
+            sl_audit=audit_dict,
         )
 
     if quote.bid <= 0 or quote.ask <= quote.bid or tick <= 0:
-        return reject("Cotización inválida o spread negativo")
+        return reject("Cotización inválida o spread negativo", RejectionCode.FEED_STALE)
 
     sl_dist = abs(entry_price - sl_price)
     if sl_dist <= 0 or (is_buy and sl_price >= quote.bid) or (not is_buy and sl_price <= quote.ask):
-        return reject("SL estructural inválido respecto al precio ejecutable")
+        return reject("SL estructural inválido respecto al precio ejecutable", RejectionCode.EXECUTION_ERROR)
 
     max_spread_ticks = int(ex_cfg["max_spread_ticks"][spec.symbol])
     if spread_ticks > max_spread_ticks:
-        return reject(f"Spread excesivo ({spread_ticks} ticks > máximo {max_spread_ticks} ticks)")
+        return reject(
+            f"Spread excesivo ({spread_ticks} ticks > máximo {max_spread_ticks} ticks)",
+            RejectionCode.SPREAD_TOO_HIGH,
+        )
 
     max_spread_frac = float(ex_cfg["max_spread_fraction_of_sl"])
     if spread / sl_dist > max_spread_frac:
-        return reject(f"Spread supera el {max_spread_frac * 100:.0f}% de la distancia al SL")
+        return reject(
+            f"Spread supera el {max_spread_frac * 100:.0f}% de la distancia al SL",
+            RejectionCode.SPREAD_TOO_HIGH,
+        )
 
     min_stop_dist = max(spec.trade_stops_level, spec.trade_freeze_level) * spec.point
     actual_stop_dist = (quote.bid - sl_price) if is_buy else (sl_price - quote.ask)
     if actual_stop_dist <= min_stop_dist + 1e-12:
-        return reject(f"Distancia al SL ({actual_stop_dist:.5f}) inferior al mínimo del broker ({min_stop_dist:.5f})")
+        return reject(
+            f"Distancia al SL ({actual_stop_dist:.5f}) inferior al mínimo del broker ({min_stop_dist:.5f})",
+            RejectionCode.EXECUTION_ERROR,
+        )
 
-    # 1) Seleccionar objetivo de liquidez real MÁS CERCANO antes de validar RR
+    # 1) Seleccionar objetivo de liquidez principal MÁS CERCANO (nunca saltar nivel intermedio)
     target = select_nearest_liquidity_target(direction, entry_price, levels, now_utc)
     if target is None:
-        return reject("Sin nivel objetivo de liquidez verificable en la dirección de la operación")
+        return reject("Sin nivel objetivo de liquidez verificable en la dirección de la operación", RejectionCode.NO_VALID_TARGET)
 
     tp_margin = int(ex_cfg["tp_margin_ticks"]) * tick
-    tp_raw = (target.price - tp_margin) if is_buy else (target.price + tp_margin)
-    tp_price = snap_price(tp_raw, tick, up=not is_buy)
+    tp_cap_raw = (target.price - tp_margin) if is_buy else (target.price + tp_margin)
+    liquidity_tp_cap = round(snap_price(tp_cap_raw, tick, up=not is_buy), spec.digits)
 
-    if (is_buy and tp_price <= entry_price) or (not is_buy and tp_price >= entry_price):
-        return reject("El objetivo de liquidez no deja margen técnico positivo respecto a la entrada", target, tp_price)
-
-    tp_dist_from_quote = (tp_price - quote.bid) if is_buy else (quote.ask - tp_price)
-    if tp_dist_from_quote <= min_stop_dist + 1e-12:
-        return reject("Distancia al TP inferior al mínimo permitido por el broker", target, tp_price)
+    if (is_buy and liquidity_tp_cap <= entry_price) or (not is_buy and liquidity_tp_cap >= entry_price):
+        return reject(
+            "El objetivo de liquidez no deja margen técnico positivo respecto a la entrada",
+            RejectionCode.INSUFFICIENT_TARGET_SPACE,
+            target,
+            liquidity_tp_cap,
+            tp_lim=liquidity_tp_cap,
+        )
 
     # 2) Calcular riesgo unitario (1.0 lote) usando funciones reales del broker + costos
     slip_ticks = int(ex_cfg["slippage_buffer_ticks"][spec.symbol])
@@ -180,34 +273,33 @@ def evaluate_trade_plan(
 
     unit_live_loss = gw.calc_profit(order_type, spec.broker_symbol, 1.0, entry_price, sl_price)
     unit_worst_loss = gw.calc_profit(order_type, spec.broker_symbol, 1.0, worst_entry, sl_price)
-    unit_live_gain = gw.calc_profit(order_type, spec.broker_symbol, 1.0, entry_price, tp_price)
+    unit_cap_gain = gw.calc_profit(order_type, spec.broker_symbol, 1.0, worst_entry, liquidity_tp_cap)
     if (
         unit_live_loss is None
         or unit_worst_loss is None
-        or unit_live_gain is None
-        or not all(math.isfinite(v) for v in (unit_live_loss, unit_worst_loss, unit_live_gain))
+        or unit_cap_gain is None
+        or not all(math.isfinite(v) for v in (unit_live_loss, unit_worst_loss, unit_cap_gain))
         or unit_live_loss >= 0
         or unit_worst_loss >= 0
-        or unit_live_gain <= 0
+        or unit_cap_gain <= 0
     ):
-        return reject("Fallo al calcular P/L unitario con el broker", target, tp_price)
+        return reject("Fallo al calcular P/L unitario con el broker", RejectionCode.EXECUTION_ERROR, target, liquidity_tp_cap, tp_lim=liquidity_tp_cap)
 
     comm_per_lot = float(ex_cfg["commission_round_trip_per_lot"][spec.symbol])
     swap_days = int(ex_cfg.get("predictable_swap_days", 0))
-    # Estimación conservadora de swap si swap_days > 0 y el swap es negativo
     raw_swap_rate = spec.swap_long if is_buy else spec.swap_short
     swap_per_lot = 0.0
     swap_is_estimate = swap_days > 0
     if swap_days > 0 and raw_swap_rate < 0:
-        # En modo puntos (swap_mode=1) o moneda, aproximar usando tick_value si es puntos
-        if spec.swap_mode == 1:
-            swap_per_lot = abs(raw_swap_rate) * spec.trade_tick_value * swap_days
+        if spec.swap_mode == 1 and spec.trade_tick_size > 0:
+            tick_per_point = spec.point / spec.trade_tick_size
+            swap_per_lot = abs(raw_swap_rate) * tick_per_point * spec.trade_tick_value * swap_days
         else:
             swap_per_lot = abs(raw_swap_rate) * swap_days
 
     unit_worst_cost = -unit_worst_loss + comm_per_lot + swap_per_lot
     if unit_worst_cost <= 0:
-        return reject("Costo de riesgo unitario inválido", target, tp_price)
+        return reject("Costo de riesgo unitario inválido", RejectionCode.EXECUTION_ERROR, target, liquidity_tp_cap, tp_lim=liquidity_tp_cap)
 
     max_allowed_risk = min(float(risk_cfg["max_risk_per_trade_usd"]), risk_budget_for_trade_usd)
     raw_volume = min(spec.volume_max, max_allowed_risk / unit_worst_cost)
@@ -215,25 +307,25 @@ def evaluate_trade_plan(
     if volume < spec.volume_min:
         return reject(
             f"Volumen mínimo ({spec.volume_min}) supera el riesgo autorizado (USD {max_allowed_risk:.2f}; mínimo costaría USD {unit_worst_cost * spec.volume_min:.2f})",
+            RejectionCode.MINIMUM_VOLUME_EXCEEDS_RISK,
             target,
-            tp_price,
+            liquidity_tp_cap,
+            tp_lim=liquidity_tp_cap,
         )
 
-    # 3) Calcular riesgo y beneficio exactos para el volumen redondeado
+    # 3) Calcular riesgo exacto y espacio disponible hasta la liquidez objetivo más cercana
     actual_loss = gw.calc_profit(order_type, spec.broker_symbol, volume, entry_price, sl_price)
     worst_loss = gw.calc_profit(order_type, spec.broker_symbol, volume, worst_entry, sl_price)
-    actual_gain = gw.calc_profit(order_type, spec.broker_symbol, volume, entry_price, tp_price)
-    worst_gain = gw.calc_profit(order_type, spec.broker_symbol, volume, worst_entry, tp_price)
+    cap_worst_gain = gw.calc_profit(order_type, spec.broker_symbol, volume, worst_entry, liquidity_tp_cap)
     if (
         actual_loss is None
         or worst_loss is None
-        or actual_gain is None
-        or worst_gain is None
+        or cap_worst_gain is None
         or actual_loss >= 0
         or worst_loss >= 0
-        or actual_gain <= 0
+        or cap_worst_gain <= 0
     ):
-        return reject("Fallo en cálculo final de beneficio/riesgo del broker", target, tp_price)
+        return reject("Fallo en cálculo final de beneficio/riesgo del broker", RejectionCode.EXECUTION_ERROR, target, liquidity_tp_cap, tp_lim=liquidity_tp_cap)
 
     commission_usd = round(comm_per_lot * volume, 4)
     swap_est_usd = round(swap_per_lot * volume, 4)
@@ -241,42 +333,98 @@ def evaluate_trade_plan(
 
     risk_live_usd = round(-actual_loss + commission_usd + swap_est_usd, 4)
     reserved_risk_usd = round(-worst_loss + commission_usd + swap_est_usd, 4)
-    net_tp_worst_usd = round(worst_gain - commission_usd - swap_est_usd, 4)
-    net_tp_live_usd = round(actual_gain - commission_usd - swap_est_usd, 4)
 
     if reserved_risk_usd > max_allowed_risk + 1e-6:
         return reject(
             f"Riesgo reservado (USD {reserved_risk_usd:.2f}) excede límite disponible (USD {max_allowed_risk:.2f})",
+            RejectionCode.RISK_BUDGET_EXHAUSTED,
             target,
-            tp_price,
+            liquidity_tp_cap,
+            tp_lim=liquidity_tp_cap,
+        )
+    if reserved_risk_usd <= 0:
+        return reject("Riesgo reservado calculado <= 0", RejectionCode.EXECUTION_ERROR, target, liquidity_tp_cap, tp_lim=liquidity_tp_cap)
+
+    avail_net_usd = round(cap_worst_gain - commission_usd - swap_est_usd, 4)
+    available_liquidity_rr = round(avail_net_usd / reserved_risk_usd, 4)
+    if available_liquidity_rr + 1e-6 < target_rr:
+        rej_code = RejectionCode.INSUFFICIENT_TARGET_SPACE if available_liquidity_rr < target_rr - 0.25 else RejectionCode.RR_BELOW_4
+        return reject(
+            f"Espacio insuficiente hasta {target.level_type} en {target.price}: RR disponible {available_liquidity_rr:.2f}R < {target_rr:.2f}R requerido",
+            rej_code,
+            target,
+            liquidity_tp_cap,
+            avail_rr=available_liquidity_rr,
+            tp_lim=liquidity_tp_cap,
         )
 
-    if reserved_risk_usd <= 0:
-        return reject("Riesgo reservado calculado <= 0", target, tp_price)
+    # 4) Fijar TP operativo EXACTAMENTE en 4R neto (no extender nunca hasta la liquidez lejana)
+    tp_price = _solve_fixed_rr_tp_price(
+        gw=gw,
+        spec=spec,
+        order_type=order_type,
+        is_buy=is_buy,
+        volume=volume,
+        base_entry=worst_entry,
+        target_rr=target_rr,
+        reserved_risk_usd=reserved_risk_usd,
+        commission_usd=commission_usd,
+        swap_est_usd=swap_est_usd,
+    )
+    if tp_price is None:
+        return reject("No se pudo resolver el precio de TP fijo 4R", RejectionCode.EXECUTION_ERROR, target, liquidity_tp_cap, avail_rr=available_liquidity_rr, tp_lim=liquidity_tp_cap)
 
+    # Verificar que el redondeo no cruce ni invada el nivel objetivo de liquidez
+    if (is_buy and tp_price > liquidity_tp_cap + 1e-12) or (not is_buy and tp_price < liquidity_tp_cap - 1e-12):
+        return reject(
+            f"TP 4R ({tp_price}) invadiría el objetivo intermedio {target.level_type} ({liquidity_tp_cap})",
+            RejectionCode.INSUFFICIENT_TARGET_SPACE,
+            target,
+            tp_price,
+            avail_rr=available_liquidity_rr,
+            tp_lim=liquidity_tp_cap,
+        )
+
+    tp_dist_from_quote = (tp_price - quote.bid) if is_buy else (quote.ask - tp_price)
+    if tp_dist_from_quote <= min_stop_dist + 1e-12:
+        return reject("Distancia al TP inferior al mínimo permitido por el broker", RejectionCode.EXECUTION_ERROR, target, tp_price, avail_rr=available_liquidity_rr, tp_lim=liquidity_tp_cap)
+
+    actual_gain = gw.calc_profit(order_type, spec.broker_symbol, volume, entry_price, tp_price)
+    worst_gain = gw.calc_profit(order_type, spec.broker_symbol, volume, worst_entry, tp_price)
+    if actual_gain is None or worst_gain is None or actual_gain <= 0 or worst_gain <= 0:
+        return reject("Fallo verificando TP fijo 4R", RejectionCode.EXECUTION_ERROR, target, tp_price, avail_rr=available_liquidity_rr, tp_lim=liquidity_tp_cap)
+
+    net_tp_worst_usd = round(worst_gain - commission_usd - swap_est_usd, 4)
+    net_tp_live_usd = round(actual_gain - commission_usd - swap_est_usd, 4)
     expected_rr = round(net_tp_worst_usd / reserved_risk_usd, 4)
     if expected_rr + 1e-6 < min_rr:
         return reject(
-            f"RR neto insuficiente ({expected_rr:.2f}R < {min_rr:.2f}R mínimo hacia {target.level_type} en {target.price})",
+            f"RR neto calculado ({expected_rr:.2f}R) inferior al mínimo {min_rr:.2f}R",
+            RejectionCode.RR_BELOW_4,
             target,
             tp_price,
+            avail_rr=available_liquidity_rr,
+            tp_lim=liquidity_tp_cap,
         )
 
     margin_req = gw.calc_margin(order_type, spec.broker_symbol, volume, entry_price)
     if margin_req is None or not math.isfinite(margin_req):
-        return reject("No se pudo calcular el margen requerido con el broker", target, tp_price)
+        return reject("No se pudo calcular el margen requerido con el broker", RejectionCode.EXECUTION_ERROR, target, tp_price, avail_rr=available_liquidity_rr, tp_lim=liquidity_tp_cap)
     if margin_req > free_margin_usd * 0.85:
         return reject(
             f"Margen libre insuficiente (requiere USD {margin_req:.2f}, libre USD {free_margin_usd:.2f})",
+            RejectionCode.RISK_BUDGET_EXHAUSTED,
             target,
             tp_price,
+            avail_rr=available_liquidity_rr,
+            tp_lim=liquidity_tp_cap,
         )
 
     return TradePlan(
         approved=True,
         reason=(
-            f"Plan validado hacia {target.level_type} ({target.price}): vol={volume}, "
-            f"riesgo=USD {risk_live_usd:.2f} (reserva USD {reserved_risk_usd:.2f}), "
+            f"TP fijo {target_rr:.1f}R validado (espacio hasta {target.level_type} {target.price}: {available_liquidity_rr:.2f}R): "
+            f"vol={volume}, riesgo=USD {risk_live_usd:.2f} (reserva USD {reserved_risk_usd:.2f}), "
             f"TP neto=USD {net_tp_live_usd:.2f}, RR neto={expected_rr:.2f}R"
         ),
         symbol=spec.symbol,
@@ -297,6 +445,13 @@ def evaluate_trade_plan(
         spread_ticks=spread_ticks,
         margin_required_usd=round(margin_req, 2),
         swap_is_estimate=swap_is_estimate,
+        rejection_code="",
+        available_liquidity_rr=available_liquidity_rr,
+        tp_method="FIXED_4R",
+        tp_limit_price=liquidity_tp_cap,
+        swap_usd=swap_est_usd,
+        sl_before_margin=audit_dict.get("sl_before_margin"),
+        sl_audit=audit_dict,
     )
 
 

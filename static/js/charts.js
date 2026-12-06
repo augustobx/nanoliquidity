@@ -291,12 +291,13 @@
           });
         }
         if (s.mss_bar_time && s.mss_bar_time >= minBarT && s.mss_bar_time <= maxBarT) {
+          const isV11 = String(payload.engine_version || s.engine_version || "").startsWith("1.1");
           markers.push({
             time: nearestBarTime(bars, s.mss_bar_time),
             position: s.direction === "BUY" ? "aboveBar" : "belowBar",
             color: "#7C3AED",
             shape: s.direction === "BUY" ? "arrowUp" : "arrowDown",
-            text: s.engine_type === "MOTOR_B_ORB" ? "Break ORB" : "MSS",
+            text: s.engine_type === "MOTOR_B_ORB" ? "Break ORB" : (isV11 ? "Conf. M1" : "MSS"),
           });
         }
         const rtTs = s.retest_bar_time || s.derived_retest_ts;
@@ -371,6 +372,24 @@
           color: Number(trade.net_pnl) >= 0 ? "#059669" : "#DC2626",
           shape: "circle",
           text: "OUT " + (Number(trade.net_pnl) >= 0 ? "+" : "") + Number(trade.net_pnl).toFixed(2),
+        });
+      }
+      if (trade.mfe_ts_utc && Number(trade.mfe_ts_utc) >= minBarT && Number(trade.mfe_ts_utc) <= maxBarT) {
+        markers.push({
+          time: nearestBarTime(bars, Number(trade.mfe_ts_utc)),
+          position: trade.direction === "BUY" ? "aboveBar" : "belowBar",
+          color: "#059669",
+          shape: "circle",
+          text: "MFE " + Number(trade.mfe_r || 0).toFixed(2) + "R",
+        });
+      }
+      if (trade.mae_ts_utc && Number(trade.mae_ts_utc) >= minBarT && Number(trade.mae_ts_utc) <= maxBarT) {
+        markers.push({
+          time: nearestBarTime(bars, Number(trade.mae_ts_utc)),
+          position: trade.direction === "BUY" ? "belowBar" : "aboveBar",
+          color: "#B91C1C",
+          shape: "circle",
+          text: "MAE " + Number(trade.mae_r || 0).toFixed(2) + "R",
         });
       }
     }

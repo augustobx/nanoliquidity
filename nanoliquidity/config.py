@@ -95,6 +95,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     if risk["min_net_rr"] < 4.0:
         raise ConfigError("El RR neto mínimo obligatorio es 4.0.")
+    if "fixed_target_rr" in risk and (not _is_finite_number(risk["fixed_target_rr"]) or risk["fixed_target_rr"] < 4.0):
+        raise ConfigError("El objetivo TP fijo estratégico debe ser >= 4.0R neto.")
     if risk["max_risk_per_trade_usd"] > risk["max_simultaneous_exposure_usd"]:
         raise ConfigError("El riesgo por operación no puede superar la exposición simultánea máxima.")
     if risk["max_simultaneous_exposure_usd"] > risk["daily_loss_budget_usd"]:
@@ -134,9 +136,18 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("predictable_swap_days debe ser entero >= 0.")
 
     sl = cfg.get("strategy_liquidity") or {}
-    if sl.get("reclaim_max_m5_bars") != 3 or sl.get("mss_max_m5_bars") != 6 or sl.get("retest_window_minutes") != 15:
-        raise ConfigError("Las ventanas estratégicas de Motor A (3 velas M5, 6 velas M5, 15 min) no deben alterarse.")
-    if sl.get("h1_pivot_left") != 2 or sl.get("h1_pivot_right") != 2 or sl.get("m5_pivot_left") != 2 or sl.get("m5_pivot_right") != 2:
+    if sl.get("reclaim_max_m5_bars") != 3 or sl.get("retest_window_minutes") != 15:
+        raise ConfigError("Las ventanas estratégicas de Motor A (3 velas M5, 15 min) no deben alterarse.")
+    if sl.get("confirmation_window_minutes", 15) != 15:
+        raise ConfigError("confirmation_window_minutes debe ser 15.")
+    if (
+        sl.get("h1_pivot_left") != 2
+        or sl.get("h1_pivot_right") != 2
+        or sl.get("m5_pivot_left") != 2
+        or sl.get("m5_pivot_right") != 2
+        or sl.get("m1_pivot_left", 2) != 2
+        or sl.get("m1_pivot_right", 2) != 2
+    ):
         raise ConfigError("Los pivotes estructurales requieren exactamente 2 velas a izquierda y 2 a derecha.")
 
     orb = cfg.get("strategy_orb") or {}

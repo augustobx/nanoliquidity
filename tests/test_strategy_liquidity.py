@@ -1,11 +1,11 @@
-"""Pruebas obligatorias del Motor A: XAUUSD Liquidity Hunter (V1 Trend y V2 Free)."""
+"""Pruebas obligatorias V1.1 del Motor A: XAUUSD Liquidity Hunter (V1 Trend y V2 Free)."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from nanoliquidity.liquidity import classify_h1_structure
-from nanoliquidity.models import LevelStatus, LiquidityLevel, ModalityId, SetupState, Side, StructureBias
+from nanoliquidity.liquidity import classify_h1_structure, evaluate_causal_sweep
+from nanoliquidity.models import LevelStatus, LiquidityLevel, ModalityId, QuoteTick, RejectionCode, SetupState, Side, StructureBias
 from nanoliquidity.risk import evaluate_trade_plan
 from nanoliquidity.strategy_liquidity import LiquidityHunterEngine, check_h1_filter
 from nanoliquidity.time_utils import UTC
@@ -43,38 +43,48 @@ def _h1_bars(bias: str):
     return [make_bar("XAUUSD", "H1", t0 + i * 3600, *p) for i, p in enumerate(seq)]
 
 
-def _base_m5_with_swing_high(t_base: int, swing_high: float = 3705.0, swing_low: float = 3700.0):
-    # 6 velas M5 previas formando un Swing High claro en índice 2 (confirmado al cierre de índice 4)
+def _base_m5(t_base: int, swing_low: float = 3700.0):
     return [
         make_bar("XAUUSD", "M5", t_base + 0 * 300, 3702.0, 3703.0, 3701.0, 3702.5),
         make_bar("XAUUSD", "M5", t_base + 1 * 300, 3702.5, 3704.0, 3702.0, 3703.5),
-        make_bar("XAUUSD", "M5", t_base + 2 * 300, 3703.5, swing_high, 3703.0, 3704.0),  # SH confirmado
-        make_bar("XAUUSD", "M5", t_base + 3 * 300, 3704.0, 3704.5, 3701.5, 3702.0),
+        make_bar("XAUUSD", "M5", t_base + 2 * 300, 3703.5, 3704.5, 3703.0, 3704.0),
+        make_bar("XAUUSD", "M5", t_base + 3 * 300, 3704.0, 3704.2, 3701.5, 3702.0),
         make_bar("XAUUSD", "M5", t_base + 4 * 300, 3702.0, 3703.0, swing_low + 0.5, 3701.0),
         make_bar("XAUUSD", "M5", t_base + 5 * 300, 3701.0, 3702.0, swing_low + 0.2, 3700.5),
     ]
 
 
-def _levels(t_avail: int, low_p: float = 3700.0, high_p: float = 3730.0):
+def _levels(t_avail: int, low_p: float = 3700.0, high_p: float = 3760.0):
     return [
         LiquidityLevel("L1", "XAUUSD", "ASIA_LOW", "LOW", low_p, t_avail, t_avail, "ASIA", "2026-12-04"),
         LiquidityLevel("H1", "XAUUSD", "PDH", "HIGH", high_p, t_avail, t_avail, "PREV", "2026-12-03"),
     ]
 
 
-def test_buy_valid_and_v1_v2_comparison(temp_env):
+def _m1_bullish_2_2_sequence(t_start: int, piv_high: float = 3702.5):
+    """6 velas M1 creando un pivote HIGH 2+2 en piv_high seguido de una ruptura M1 confirmada al cierre."""
+    return [
+        make_bar("XAUUSD", "M1", t_start + 0 * 60, 3700.6, 3701.2, 3700.2, 3701.0),
+        make_bar("XAUUSD", "M1", t_start + 1 * 60, 3701.0, 3701.8, 3700.8, 3701.6),
+        make_bar("XAUUSD", "M1", t_start + 2 * 60, 3701.6, piv_high, 3701.4, 3702.0),  # Centro Swing High = 3702.5
+        make_bar("XAUUSD", "M1", t_start + 3 * 60, 3702.0, 3702.2, 3701.1, 3701.3),
+        make_bar("XAUUSD", "M1", t_start + 4 * 60, 3701.3, 3701.9, 3701.0, 3701.7),  # Aquí confirma piv_high (2+2)
+        make_bar("XAUUSD", "M1", t_start + 5 * 60, 3701.7, 3703.2, 3701.6, 3703.0),  # Cierre rompe 3702.5 -> Señal BUY V1.1
+    ]
+
+
+def test_buy_valid_v11_m5_reclaim_m1_pivot_and_fixed_4r_tp(temp_env):
     _, _, cfg, gw = temp_env
     eng = LiquidityHunterEngine(cfg)
     t_base = int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp())
-    lvls = _levels(t_base - 3600, low_p=3700.0, high_p=3730.0)
-    m5 = _base_m5_with_swing_high(t_base, swing_high=3704.8)
+    lvls = _levels(t_base - 3600, low_p=3700.0, high_p=3780.0)
+    m5 = _base_m5(t_base)
     h1_bull = _h1_bars("BULLISH")
 
-    # Paso inicial: cargar historial previo sin barrido
     sigs, _, _ = eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, m5[-1].close_time)
     assert sigs == []
 
-    # Vela 6: barrido debajo de 3700.00 (low 3698.50) sin recuperar aún (close 3699.80)
+    # Vela 6: barrido causal debajo de 3700.00 (low 3698.50) sin recuperar aún (close 3699.80)
     b6 = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3698.5, 3699.8)
     m5.append(b6)
     sigs, _, _ = eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, b6.close_time)
@@ -83,34 +93,30 @@ def test_buy_valid_and_v1_v2_comparison(temp_env):
     assert setup.state == SetupState.WAITING_RECLAIM
     assert lvls[0].status == LevelStatus.SWEPT
 
-    # Vela 7: recuperación M5 (close 3701.5 > 3700.0)
+    # Vela 7: recuperación M5 (close 3701.5 > 3700.0) -> V1.1 espera confirmación M1 (2+2) dentro de 15m
     b7 = make_bar("XAUUSD", "M5", t_base + 7 * 300, 3699.8, 3702.0, 3699.0, 3701.5)
     m5.append(b7)
     eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, b7.close_time)
-    assert setup.state == SetupState.WAITING_MSS
+    assert setup.state == SetupState.WAITING_CONFIRMATION
 
-    # Vela 8: MSS alcista (close 3705.2 > swing high 3704.8)
-    b8 = make_bar("XAUUSD", "M5", t_base + 8 * 300, 3701.5, 3705.8, 3701.2, 3705.2)
-    m5.append(b8)
-    eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, b8.close_time)
-    assert setup.state == SetupState.WAITING_RETEST
-
-    # Velas M1 después de MSS: M1 retrocede a 3704.8 (toca), cierra en 3705.1 con cuerpo alcista
-    m1_1 = make_bar("XAUUSD", "M1", b8.close_time + 60, 3705.2, 3705.3, 3704.9, 3705.0)
-    m1_2 = make_bar("XAUUSD", "M1", b8.close_time + 120, 3704.9, 3705.4, 3704.75, 3705.3)
-    sigs, _, h1_snap = eng.process_closed_bars(m5, [m1_1, m1_2], h1_bull, lvls, 0.01, m1_2.close_time)
+    # Velas M1 después del reclaim M5 formando pivote 2+2 en 3702.5 y rompiéndolo en el cierre 6
+    m1_seq = _m1_bullish_2_2_sequence(b7.close_time, piv_high=3702.5)
+    sigs, _, _ = eng.process_closed_bars(m5, m1_seq, h1_bull, lvls, 0.01, m1_seq[-1].close_time)
     assert len(sigs) == 1
     sig = sigs[0]
     assert sig.direction == Side.BUY
     assert sig.sl_price == 3698.49  # 3698.50 - 1 tick
+    assert sig.mss_level == 3702.5
+    assert lvls[0].status == LevelStatus.CONSUMED  # Consumido tras confirmar
 
-    # Verificar RR >= 4R con target 3730.0 (distancia SL ~6.81, distancia TP ~24.69 -> ~3.6R? Ajustemos TP a 3736 para >4R!)
-    lvls[1].price = 3736.0
-    from nanoliquidity.models import QuoteTick
-    q = QuoteTick("XAUUSD", m1_2.close_time + 1, (m1_2.close_time + 1) * 1000, 3705.25, 3705.35)
-    plan = evaluate_trade_plan(gw, cfg, default_xau_spec(), q, Side.BUY, sig.sl_price, lvls, 10000.0, 25.0, m1_2.close_time + 1)
+    # Validar plan: aunque H1 target está en 3780 (~17R), el TP operativo V1.1 queda fijado estrictamente en ~4.0R neto!
+    q = QuoteTick("XAUUSD", m1_seq[-1].close_time + 1, (m1_seq[-1].close_time + 1) * 1000, 3702.95, 3703.05)
+    plan = evaluate_trade_plan(gw, cfg, default_xau_spec(), q, Side.BUY, sig.sl_price, lvls, 10000.0, 25.0, m1_seq[-1].close_time + 1)
     assert plan.approved is True
-    assert plan.expected_rr >= 4.0
+    assert plan.tp_method == "FIXED_4R"
+    assert 4.0 <= plan.expected_rr <= 4.15
+    assert plan.available_liquidity_rr > 10.0
+    assert plan.tp_price < 3730.0  # No se extiende hasta la liquidez lejana de 3780!
 
     # V1 acepta con H1 alcista, rechaza con H1 bajista/lateral/indeterminado; V2 siempre permite
     assert check_h1_filter(ModalityId.GOLD_LIQUIDITY_TREND, Side.BUY, StructureBias.BULLISH)[0] is True
@@ -120,15 +126,15 @@ def test_buy_valid_and_v1_v2_comparison(temp_env):
     assert check_h1_filter(ModalityId.GOLD_LIQUIDITY_FREE, Side.BUY, StructureBias.BEARISH)[0] is True
 
 
-def test_sell_valid_symmetric(temp_env):
+def test_sell_valid_symmetric_with_ask_spread_sl(temp_env):
     _, _, cfg, _ = temp_env
     eng = LiquidityHunterEngine(cfg)
     t_base = int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp())
-    lvls = _levels(t_base - 3600, low_p=3660.0, high_p=3705.0)
+    lvls = _levels(t_base - 3600, low_p=3650.0, high_p=3705.0)
     m5 = [
         make_bar("XAUUSD", "M5", t_base + 0 * 300, 3703.0, 3704.0, 3702.0, 3702.5),
         make_bar("XAUUSD", "M5", t_base + 1 * 300, 3702.5, 3703.0, 3701.0, 3701.5),
-        make_bar("XAUUSD", "M5", t_base + 2 * 300, 3701.5, 3702.0, 3700.0, 3701.0),  # SL confirmado = 3700.0
+        make_bar("XAUUSD", "M5", t_base + 2 * 300, 3701.5, 3702.0, 3700.0, 3701.0),
         make_bar("XAUUSD", "M5", t_base + 3 * 300, 3701.0, 3703.0, 3700.8, 3702.5),
         make_bar("XAUUSD", "M5", t_base + 4 * 300, 3702.5, 3704.0, 3702.0, 3703.5),
         make_bar("XAUUSD", "M5", t_base + 5 * 300, 3703.5, 3704.5, 3703.0, 3704.2),
@@ -141,109 +147,87 @@ def test_sell_valid_symmetric(temp_env):
     m5.append(b6)
     eng.process_closed_bars(m5, [], h1_bear, lvls, 0.01, b6.close_time)
     setup = next(iter(eng.active_setups.values()))
-    assert setup.state == SetupState.WAITING_MSS
+    assert setup.state == SetupState.WAITING_CONFIRMATION
 
-    # MSS bajista (close 3699.5 < 3700.0)
-    b7 = make_bar("XAUUSD", "M5", t_base + 7 * 300, 3704.5, 3704.6, 3699.0, 3699.5)
-    m5.append(b7)
-    eng.process_closed_bars(m5, [], h1_bear, lvls, 0.01, b7.close_time)
-    assert setup.state == SetupState.WAITING_RETEST
-
-    # M1 toca 3700.0 y cierra bajista por debajo
-    m1 = make_bar("XAUUSD", "M1", b7.close_time + 60, 3699.8, 3700.05, 3699.2, 3699.3)
-    sigs, _, _ = eng.process_closed_bars(m5, [m1], h1_bear, lvls, 0.01, m1.close_time)
+    # M1 forma pivote LOW 2+2 (3702.8) tras reclaim y rompe por debajo en vela 6
+    m1_sell = [
+        make_bar("XAUUSD", "M1", b6.close_time + 0 * 60, 3704.5, 3704.8, 3703.6, 3703.9),
+        make_bar("XAUUSD", "M1", b6.close_time + 1 * 60, 3703.9, 3704.2, 3703.2, 3703.4),
+        make_bar("XAUUSD", "M1", b6.close_time + 2 * 60, 3703.4, 3703.7, 3702.8, 3703.1),  # Swing Low 2+2
+        make_bar("XAUUSD", "M1", b6.close_time + 3 * 60, 3703.1, 3704.0, 3703.0, 3703.8),
+        make_bar("XAUUSD", "M1", b6.close_time + 4 * 60, 3703.8, 3704.1, 3703.3, 3703.5),  # Confirma pivote 3702.8
+        make_bar("XAUUSD", "M1", b6.close_time + 5 * 60, 3703.5, 3703.6, 3702.2, 3702.4),  # Ruptura bajista < 3702.8
+    ]
+    sigs, _, _ = eng.process_closed_bars(m5, m1_sell, h1_bear, lvls, 0.01, m1_sell[-1].close_time, observed_spread_px=0.20)
     assert len(sigs) == 1
     assert sigs[0].direction == Side.SELL
-    assert sigs[0].sl_price == 3706.51
+    # SELL incorpora spread Ask (0.20) + buffer (0.01) encima del sweep_extreme Bid (3706.50) = 3706.71
+    assert sigs[0].sl_price == 3706.71
+    assert sigs[0].sl_audit["basis"] == "ASK_SPREAD_PLUS_BUFFER"
 
 
-def test_sweep_without_reclaim_and_touch_not_sweep(temp_env):
-    _, _, cfg, _ = temp_env
-    eng = LiquidityHunterEngine(cfg)
-    t_base = int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp())
-    lvls = _levels(t_base - 3600, low_p=3700.0)
-    m5 = _base_m5_with_swing_high(t_base)
-    h1_bull = _h1_bars("BULLISH")
-    eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, m5[-1].close_time)
-
-    # Simple toque exacto (3700.00) NO es barrido
-    b_touch = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3700.0, 3700.8)
-    m5.append(b_touch)
-    eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, b_touch.close_time)
-    assert len(eng.active_setups) == 0
-
-    # Barrido real (3699.5) sin recuperación en las siguientes 3 velas -> expira
-    for k in range(7, 11):
-        bk = make_bar("XAUUSD", "M5", t_base + k * 300, 3699.9, 3700.2, 3699.2, 3699.6)
-        m5.append(bk)
-        eng.process_closed_bars(m5, [], h1_bull, lvls, 0.01, bk.close_time)
-    setup = next(iter(eng.active_setups.values()))
-    assert setup.state == SetupState.SETUP_EXPIRED
-    assert setup.invalid_reason == "RECUPERACION_FUERA_DE_TIEMPO"
-
-
-def test_mss_wick_only_mss_timeout_and_retest_timeout_and_extreme_break(temp_env):
+def test_causal_cross_touch_already_beyond_and_timeouts(temp_env):
     _, _, cfg, _ = temp_env
     t_base = int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp())
     h1_bull = _h1_bars("BULLISH")
 
-    # 1) MSS solo mecha + vencimiento de 6 velas M5
+    # 1) Cruce causal: touch exacto no barre; barra ya debajo (ALREADY_BEYOND) se descarta y consume
+    lvl = LiquidityLevel("L_C", "XAUUSD", "ASIA_LOW", "LOW", 3700.0, t_base, t_base, "ASIA", "2026-12-04")
+    b_prev_valid = make_bar("XAUUSD", "M5", t_base + 300, 3701.0, 3702.0, 3700.5, 3701.2)
+    b_touch = make_bar("XAUUSD", "M5", t_base + 600, 3701.2, 3701.5, 3700.0, 3700.8)
+    assert evaluate_causal_sweep(lvl, b_touch, b_prev_valid, 0.01).cross_kind == "TOUCH_ONLY"
+
+    b_already = make_bar("XAUUSD", "M5", t_base + 900, 3698.0, 3698.5, 3696.0, 3697.0)
+    b_prev_below = make_bar("XAUUSD", "M5", t_base + 600, 3699.0, 3699.5, 3698.0, 3698.5)
+    ev_ab = evaluate_causal_sweep(lvl, b_already, b_prev_below, 0.01)
+    assert ev_ab.is_cross is False and ev_ab.cross_kind == "ALREADY_BEYOND"
+
+    # 2) Barrido real sin reclaim en 3 velas -> RECLAIM_TIMEOUT
     eng1 = LiquidityHunterEngine(cfg)
     lvls1 = _levels(t_base - 3600, low_p=3700.0)
-    m5 = _base_m5_with_swing_high(t_base, swing_high=3705.0)
-    eng1.process_closed_bars(m5, [], h1_bull, lvls1, 0.01, m5[-1].close_time)
-    b6 = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3699.0, 3700.8)  # sweep + reclaim
-    m5.append(b6)
-    eng1.process_closed_bars(m5, [], h1_bull, lvls1, 0.01, b6.close_time)
-    # 6 velas donde una hace mecha 3706 pero cierra 3704.9 (NO es MSS)
-    for k in range(7, 13):
-        bk = make_bar("XAUUSD", "M5", t_base + k * 300, 3702.0, 3706.0, 3701.0, 3704.9)
-        m5.append(bk)
-        eng1.process_closed_bars(m5, [], h1_bull, lvls1, 0.01, bk.close_time)
+    m5_1 = _base_m5(t_base)
+    eng1.process_closed_bars(m5_1, [], h1_bull, lvls1, 0.01, m5_1[-1].close_time)
+    for k in range(6, 11):
+        bk = make_bar("XAUUSD", "M5", t_base + k * 300, 3699.9, 3700.2, 3699.2, 3699.6)
+        m5_1.append(bk)
+        eng1.process_closed_bars(m5_1, [], h1_bull, lvls1, 0.01, bk.close_time)
     s1 = next(iter(eng1.active_setups.values()))
     assert s1.state == SetupState.SETUP_EXPIRED
-    assert s1.invalid_reason == "MSS_FUERA_DE_TIEMPO"
+    assert s1.rejection_code == RejectionCode.RECLAIM_TIMEOUT.value
+    assert lvls1[0].status == LevelStatus.CONSUMED
 
-    # 2) Invalidación por ruptura del extremo del barrido tras recuperación
+    # 3) Sin pivote M1 válido tras reclaim en 15 min -> STRUCTURE_NOT_AVAILABLE
     eng2 = LiquidityHunterEngine(cfg)
     lvls2 = _levels(t_base - 3600, low_p=3700.0)
-    m5_2 = _base_m5_with_swing_high(t_base, swing_high=3705.0)
+    m5_2 = _base_m5(t_base)
     eng2.process_closed_bars(m5_2, [], h1_bull, lvls2, 0.01, m5_2[-1].close_time)
-    b6_2 = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3699.0, 3700.8)
+    b6_2 = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3699.0, 3700.8)  # sweep + reclaim
     m5_2.append(b6_2)
     eng2.process_closed_bars(m5_2, [], h1_bull, lvls2, 0.01, b6_2.close_time)
-    b7_2 = make_bar("XAUUSD", "M5", t_base + 7 * 300, 3700.8, 3701.5, 3698.8, 3700.2)  # rompe 3699.0!
-    m5_2.append(b7_2)
-    eng2.process_closed_bars(m5_2, [], h1_bull, lvls2, 0.01, b7_2.close_time)
+    eng2.process_closed_bars(m5_2, [], h1_bull, lvls2, 0.01, b6_2.close_time + 16 * 60)
     s2 = next(iter(eng2.active_setups.values()))
-    assert s2.state == SetupState.SETUP_INVALIDATED
-    assert s2.invalid_reason == "INVALIDACION_EXTREMO_BARRIDO"
+    assert s2.state == SetupState.SETUP_EXPIRED
+    assert s2.rejection_code == RejectionCode.STRUCTURE_NOT_AVAILABLE.value
 
-    # 3) Retroceso fuera de tiempo (> 15 min)
+    # 4) Ruptura de extremo del barrido después del reclaim -> SWEEP_EXTREME_INVALIDATED
     eng3 = LiquidityHunterEngine(cfg)
     lvls3 = _levels(t_base - 3600, low_p=3700.0)
-    m5_3 = _base_m5_with_swing_high(t_base, swing_high=3705.0)
+    m5_3 = _base_m5(t_base)
     eng3.process_closed_bars(m5_3, [], h1_bull, lvls3, 0.01, m5_3[-1].close_time)
     b6_3 = make_bar("XAUUSD", "M5", t_base + 6 * 300, 3700.5, 3701.0, 3699.0, 3700.8)
     m5_3.append(b6_3)
     eng3.process_closed_bars(m5_3, [], h1_bull, lvls3, 0.01, b6_3.close_time)
-    b7_3 = make_bar("XAUUSD", "M5", t_base + 7 * 300, 3700.8, 3706.0, 3700.5, 3705.5)  # MSS
+    b7_3 = make_bar("XAUUSD", "M5", t_base + 7 * 300, 3700.8, 3701.5, 3698.8, 3700.2)
     m5_3.append(b7_3)
     eng3.process_closed_bars(m5_3, [], h1_bull, lvls3, 0.01, b7_3.close_time)
-    # Avanzar 16 minutos sin gatillo
-    sigs3, _, _ = eng3.process_closed_bars(m5_3, [], h1_bull, lvls3, 0.01, b7_3.close_time + 16 * 60)
-    assert sigs3 == []
     s3 = next(iter(eng3.active_setups.values()))
-    assert s3.state == SetupState.SETUP_EXPIRED
-    assert s3.invalid_reason == "RETROCESO_FUERA_DE_TIEMPO"
+    assert s3.state == SetupState.SETUP_INVALIDATED
+    assert s3.rejection_code == RejectionCode.SWEEP_EXTREME_INVALIDATED.value
 
 
-def test_intermediate_liquidity_rejects_insufficient_rr(temp_env):
+def test_intermediate_liquidity_rejects_insufficient_space(temp_env):
     _, _, cfg, gw = temp_env
-    from nanoliquidity.models import QuoteTick
-
     t_now = int(datetime(2026, 12, 4, 10, 0, tzinfo=UTC).timestamp())
-    # Nivel intermedio a 3715 (solo ~2R con SL a 3699 y entrada a 3705) aunque exista otro nivel en 3760!
     lvls = [
         LiquidityLevel("H_NEAR", "XAUUSD", "ASIA_HIGH", "HIGH", 3715.0, t_now - 3600, t_now - 3600, "ASIA", "2026-12-04"),
         LiquidityLevel("H_FAR", "XAUUSD", "PDH", "HIGH", 3760.0, t_now - 7200, t_now - 7200, "PREV", "2026-12-03"),
@@ -252,4 +236,5 @@ def test_intermediate_liquidity_rejects_insufficient_rr(temp_env):
     plan = evaluate_trade_plan(gw, cfg, default_xau_spec(), q, Side.BUY, 3699.0, lvls, 10000.0, 25.0, t_now)
     assert plan.approved is False
     assert plan.target_level is not None and plan.target_level.level_id == "H_NEAR"
-    assert "RR neto insuficiente" in plan.reason
+    assert plan.rejection_code in (RejectionCode.INSUFFICIENT_TARGET_SPACE.value, RejectionCode.RR_BELOW_4.value)
+    assert plan.available_liquidity_rr < 4.0
