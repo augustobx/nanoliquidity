@@ -1,0 +1,9 @@
+MetaTrader5==5.0.5370
+fastapi==0.128.0
+uvicorn==0.40.0
+websockets==15.0.1
+httpx==0.28.1
+pytest==8.4.2
+tzdata==2025.2
+pydantic==2.12.5
+python-multipart==0.0.22

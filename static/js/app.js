@@ -1,0 +1,1229 @@
+/* SPA Principal NanoLiquidity V1.0 — Visual NanoLabs Theme 2 */
+(function () {
+  "use strict";
+
+  const PALETTES = [
+    { id: "orange", name: "Sunset Orange", color: "#FF6600" },
+    { id: "blue", name: "Orion Blue", color: "#2563EB" },
+    { id: "emerald", name: "Emerald Racing", color: "#059669" },
+    { id: "purple", name: "Purple Nebula", color: "#7C3AED" },
+    { id: "crimson", name: "Crimson Sport", color: "#DC2626" },
+    { id: "amber", name: "Cyber Gold", color: "#D97706" },
+    { id: "slate", name: "Titanium Stealth", color: "#475569" },
+  ];
+
+  const MODALITY_LABELS = {
+    GOLD_LIQUIDITY_TREND: "V1 · Gold Liquidity Trend",
+    GOLD_LIQUIDITY_FREE: "V2 · Gold Liquidity Free",
+    NASDAQ_OPENING_RANGE: "V3 · NASDAQ Opening Range",
+  };
+
+  const state = {
+    auth: { authenticated: false, needs_setup: false, username: "", csrf_token: "" },
+    screen: "overview",
+    sidebarCollapsed: localStorage.getItem("nl-sidebar-plegado") === "1",
+    theme: localStorage.getItem("nl-theme") || "light",
+    palette: localStorage.getItem("nl-palette") || "orange",
+    live: null,
+    wsConnected: false,
+    ws: null,
+    chartParams: { symbol: "XAUUSD", timeframe: "M5", modality: "GOLD_LIQUIDITY_TREND", trade_id: "" },
+    chartOverlays: { levels: true, sessions: true, orb: true, pivots: true, setups: true },
+    chartData: null,
+    historyParams: { preset: "today", from: "", to: "", symbol: "", modality: "", direction: "", session_name: "", result_filter: "" },
+    historyData: null,
+    compPreset: "all",
+    compData: null,
+    configData: null,
+    auditParams: { category: "", level: "", q: "" },
+    auditData: null,
+    exportPeriod: { preset: "all", from: "", to: "" },
+    modal: null,
+    loginError: "",
+  };
+
+  function applyThemeAndPalette() {
+    const html = document.documentElement;
+    html.setAttribute("data-theme", state.theme);
+    if (state.theme === "dark") html.classList.add("dark");
+    else html.classList.remove("dark");
+    html.setAttribute("data-palette", state.palette);
+    document.cookie = "nl-theme=" + state.theme + ";path=/;SameSite=Strict";
+    document.cookie = "nl-palette=" + state.palette + ";path=/;SameSite=Strict";
+  }
+
+  function toast(msg, kind) {
+    const host = document.getElementById("nl-toasts");
+    if (!host) return;
+    const div = document.createElement("div");
+    div.className = "ot-toast ot-toast--" + (kind || "info");
+    div.textContent = msg;
+    host.appendChild(div);
+    setTimeout(() => div.remove(), 4500);
+  }
+
+  async function api(url, opts) {
+    const o = Object.assign({ credentials: "same-origin", headers: {} }, opts || {});
+    if (o.method && o.method.toUpperCase() !== "GET") {
+      o.headers["Content-Type"] = "application/json";
+      if (state.auth.csrf_token) o.headers["X-NL-CSRF"] = state.auth.csrf_token;
+    }
+    const resp = await fetch(url, o);
+    if (resp.status === 401) {
+      state.auth.authenticated = false;
+      state.loginError = "Sesión expirada o cerrada. Ingrese nuevamente para continuar.";
+      disconnectWS();
+      render();
+      throw new Error("Sesión expirada");
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || data.error || ("Error HTTP " + resp.status));
+    return data;
+  }
+
+  function esc(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtUsd(v) {
+    if (v == null || !isFinite(v)) return "—";
+    const n = Number(v);
+    return (n < 0 ? "-USD " : "USD ") + Math.abs(n).toFixed(2);
+  }
+
+  function fmtDur(sec) {
+    if (sec == null || !isFinite(sec)) return "—";
+    const s = Math.max(0, Math.floor(Number(sec)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + r + "s";
+    return r + "s";
+  }
+
+  function fmtTsArg(sec) {
+    if (!sec) return "—";
+    return new Date(Number(sec) * 1000).toLocaleString("es-AR", {
+      timeZone: "America/Argentina/Buenos_Aires",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  }
+
+  function fmtIsoArg(iso) {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleString("es-AR", {
+        timeZone: "America/Argentina/Buenos_Aires",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      });
+    } catch (e) {
+      return iso;
+    }
+  }
+
+  function chip(text, tone) {
+    return '<span class="bh-chip bh-chip--' + (tone || "neutral") + '">' + esc(text) + "</span>";
+  }
+
+  function connectWS() {
+    disconnectWS();
+    if (!state.auth.authenticated) return;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(proto + "//" + location.host + "/ws/live");
+    state.ws = ws;
+    ws.onopen = () => {
+      state.wsConnected = true;
+      updateLiveDom();
+    };
+    ws.onmessage = (ev) => {
+      try {
+        state.live = JSON.parse(ev.data);
+        updateLiveDom();
+      } catch (e) {}
+    };
+    ws.onclose = () => {
+      state.wsConnected = false;
+      if (state.auth.authenticated) {
+        setTimeout(() => {
+          if (state.auth.authenticated && (!state.ws || state.ws.readyState === WebSocket.CLOSED)) connectWS();
+        }, 3000);
+      }
+    };
+  }
+
+  function disconnectWS() {
+    if (state.ws) {
+      try { state.ws.close(); } catch (e) {}
+      state.ws = null;
+    }
+    state.wsConnected = false;
+  }
+
+  function updateLiveDom() {
+    if (state.screen === "overview" || state.screen === "live" || state.screen === "positions") {
+      const slot = document.getElementById("nl-screen-root");
+      if (slot) slot.innerHTML = renderActiveScreen();
+      bindScreenHandlers();
+    }
+    const hdr = document.getElementById("nl-header-status");
+    if (hdr) hdr.innerHTML = renderHeaderStatusPills();
+    const btns = document.getElementById("nl-pause-btn");
+    if (btns && state.live) {
+      const paused = state.live.engine.pause_new_entries || state.live.engine.operational_mode === "PAUSED";
+      btns.textContent = paused ? "Reanudar entradas" : "Pausar entradas";
+      btns.className = "bh-btn bh-btn-small " + (paused ? "bh-btn-primary" : "bh-btn-warning");
+    }
+  }
+
+  async function bootstrap() {
+    applyThemeAndPalette();
+    try {
+      const st = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
+      state.auth = st;
+      if (st.authenticated) {
+        state.live = await api("/api/overview");
+        connectWS();
+      }
+    } catch (e) {}
+    render();
+  }
+
+  function render() {
+    const app = document.getElementById("app");
+    if (!app) return;
+    if (!state.auth.authenticated) {
+      app.innerHTML = renderLoginScreen();
+      bindLoginHandlers();
+      if (window.initNanoLabsLoginScene) window.initNanoLabsLoginScene();
+      return;
+    }
+    app.innerHTML = renderShell();
+    bindShellHandlers();
+    loadScreenDataIfNeeded();
+  }
+
+  function renderLoginScreen() {
+    const isSetup = state.auth.needs_setup;
+    return `
+      <div class="nl-login-root">
+        <div class="nl-login-nebula"></div>
+        <canvas id="nl-login-canvas"></canvas>
+        <div class="nl-login-brand-col">
+          <div class="nl-login-area">
+            <span class="nl-login-area-dot"></span>
+            <span>NanoLiquidity V1.0 · Trading Algorítmico Cuantitativo</span>
+          </div>
+          <div id="nl-login-hero" class="nl-login-hero">
+            <h1 class="nl-login-title">NanoLiquidity</h1>
+            <p class="nl-login-subtitle">
+              Ejecución algorítmica determinista basada en liquidez, estructura de mercado y control estricto de riesgo en MetaTrader 5 (Pepperstone DEMO).
+            </p>
+          </div>
+          <div class="nl-login-footer">
+            <div class="nl-powered-pill">
+              <img src="/static/nanolabs/logo-nanolabs.svg" width="18" height="18" alt="NanoLabs" />
+              <span>Powered by NanoLabs</span>
+            </div>
+            <div class="nl-login-foot-sub">NanoLabs · Quantitative Execution Cloud · Acceso Local Protegido</div>
+          </div>
+        </div>
+        <div class="nl-login-card-wrap">
+          <form id="nl-login-form" class="nl-login-card">
+            <div class="nl-login-card-head">
+              <div class="nl-login-mark-box">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/>
+                </svg>
+              </div>
+              <div>
+                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.0"}</h2>
+                <p class="desc">${isSetup ? "Defina su usuario y contraseña de operador local para proteger el panel." : "Panel de Control Financiero y Auditoría · Tema Claro"}</p>
+              </div>
+            </div>
+            ${state.loginError ? `<div class="bh-alert bh-alert--danger" style="margin-bottom:14px">${esc(state.loginError)}</div>` : ""}
+            <div class="nl-field">
+              <label for="nl-user">Usuario operador</label>
+              <div class="nl-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 14.5-4 16 0"/></svg>
+                <input id="nl-user" type="text" required autocomplete="username" placeholder="operador" value="${isSetup ? "operador" : ""}" />
+              </div>
+            </div>
+            <div class="nl-field">
+              <label for="nl-pass">Contraseña local ${isSetup ? "(mín. 8 caracteres)" : ""}</label>
+              <div class="nl-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <input id="nl-pass" type="password" required autocomplete="${isSetup ? "new-password" : "current-password"}" placeholder="••••••••" />
+              </div>
+            </div>
+            <button type="submit" class="bhi-brillo">${isSetup ? "Crear credencial e ingresar" : "Ingresar al panel"}</button>
+            <div class="nl-login-secure">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Conexión local exclusiva en 127.0.0.1 · Sesión protegida con CSRF.</span>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindLoginHandlers() {
+    const form = document.getElementById("nl-login-form");
+    if (!form) return;
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      state.loginError = "";
+      const username = document.getElementById("nl-user").value.trim();
+      const password = document.getElementById("nl-pass").value;
+      const endpoint = state.auth.needs_setup ? "/api/auth/setup" : "/api/auth/login";
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "No se pudo iniciar sesión");
+        state.auth = { authenticated: true, needs_setup: false, username: data.username, csrf_token: data.csrf_token };
+        state.live = await api("/api/overview");
+        connectWS();
+        render();
+      } catch (err) {
+        state.loginError = err.message;
+        render();
+      }
+    });
+  }
+
+  function renderHeaderStatusPills() {
+    const lv = state.live;
+    if (!lv) return chip("Cargando...", "neutral");
+    const eng = lv.engine;
+    const engChip = eng.alive
+      ? (eng.status === "PAUSADO" ? chip("Motor: PAUSADO", "warning") : eng.status === "BLOQUEADO" ? chip("Motor: BLOQUEADO", "danger") : chip("Motor: ACTIVO", "success"))
+      : chip("Motor: DETENIDO", "danger");
+    const modeTone = eng.operational_mode === "DEMO_ORDERS" ? "success" : eng.operational_mode === "PAUSED" ? "warning" : "info";
+    const modeChip = chip("Modo: " + eng.operational_mode, modeTone);
+    const mt5Chip = eng.account_key ? chip("MT5: " + eng.account_key, "info") : chip("MT5: Sin enlace", "danger");
+    const newsOk = lv.news && lv.news.health && lv.news.health.status === "OK";
+    const newsChip = lv.news && lv.news.blocked ? chip("Noticias: BLOQUEADO", "warning") : newsOk ? chip("Calendario: OK", "success") : chip("Calendario: " + (lv.news?.health?.status || "N/D"), "danger");
+    return [engChip, modeChip, mt5Chip, newsChip].join(" ");
+  }
+
+  function renderShell() {
+    const lv = state.live;
+    const paused = lv && (lv.engine.pause_new_entries || lv.engine.operational_mode === "PAUSED");
+    const navItems = [
+      { id: "overview", label: "Inicio", icon: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>' },
+      { id: "live", label: "Operativa en vivo", icon: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>' },
+      { id: "charts", label: "Gráficos", icon: '<path d="M3 3v18h18"/><path d="M7 15l4-5 4 3 5-7"/>' },
+      { id: "positions", label: "Posiciones abiertas", icon: '<path d="M4 7h16M4 12h16M4 17h10"/>' },
+      { id: "history", label: "Historial", icon: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>' },
+      { id: "comparisons", label: "Comparativas", icon: '<path d="M18 20V10M12 20V4M6 20v-6"/>' },
+      { id: "settings", label: "Configuración", icon: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>' },
+      { id: "audit", label: "Auditoría y logs", icon: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8"/>' },
+      { id: "exports", label: "Exportaciones", icon: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>' },
+    ];
+
+    return `
+      <div class="bh-shell">
+        <header class="bh-header">
+          <a href="#inicio" class="bh-logo" data-nav="overview">
+            <div class="bh-logo-tile">
+              <div class="ot-mark">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/>
+                </svg>
+              </div>
+            </div>
+            <div class="bh-brand-text">
+              <span class="bh-brand-name">NanoLiquidity V1.0</span>
+              <span class="bh-brand-sub">Pepperstone DEMO · XAUUSD &amp; NAS100</span>
+            </div>
+          </a>
+          <div id="nl-header-status" class="bh-header-center">${renderHeaderStatusPills()}</div>
+          <div class="bh-header-actions">
+            <button id="nl-pause-btn" class="bh-btn bh-btn-small ${paused ? "bh-btn-primary" : "bh-btn-warning"}">${paused ? "Reanudar entradas" : "Pausar entradas"}</button>
+            <button id="nl-close-all-btn" class="bh-btn bh-btn-small bh-btn-danger">Cerrar todas (NL)</button>
+            <div class="nl-palette-wrap">
+              <button id="nl-palette-btn" class="bh-btn bh-btn-small bh-btn-secondary" title="Paleta corporativa">Paleta</button>
+              <div id="nl-palette-menu" class="nl-palette-menu hidden">
+                ${PALETTES.map((p) => `<button class="nl-palette-opt" data-palette="${p.id}"><span class="nl-palette-dot" style="background:${p.color}"></span><span>${p.name}</span></button>`).join("")}
+              </div>
+            </div>
+            <button id="nl-theme-btn" class="bh-btn bh-btn-small bh-btn-secondary" title="Tema claro / oscuro">${state.theme === "dark" ? "Tema Claro" : "Tema Oscuro"}</button>
+            <button id="nl-logout-btn" class="bh-btn bh-btn-small bh-btn-secondary">Salir (${esc(state.auth.username)})</button>
+          </div>
+        </header>
+        <div class="bh-body">
+          <aside class="bh-sidebar ${state.sidebarCollapsed ? "bh-sidebar--collapsed" : ""}">
+            ${navItems
+              .map(
+                (it) => `
+              <button class="bh-sidebar__item ${state.screen === it.id ? "active" : ""}" data-nav="${it.id}" title="${it.label}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${it.icon}</svg>
+                <span class="bh-sidebar__label">${it.label}</span>
+              </button>`
+              )
+              .join("")}
+            <div class="bh-sidebar__toggle">
+              <button id="nl-collapse-btn" class="bh-sidebar__item" title="Plegar o expandir barra">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+                <span class="bh-sidebar__label">${state.sidebarCollapsed ? "Expandir" : "Plegar menú"}</span>
+              </button>
+            </div>
+          </aside>
+          <main class="bh-main">
+            <div id="nl-screen-root">${renderActiveScreen()}</div>
+          </main>
+        </div>
+      </div>
+      ${renderModal()}
+    `;
+  }
+
+  function renderActiveScreen() {
+    switch (state.screen) {
+      case "overview": return renderOverview();
+      case "live": return renderLive();
+      case "charts": return renderCharts();
+      case "positions": return renderPositions();
+      case "history": return renderHistory();
+      case "comparisons": return renderComparisons();
+      case "settings": return renderSettings();
+      case "audit": return renderAudit();
+      case "exports": return renderExports();
+      default: return renderOverview();
+    }
+  }
+
+  function renderOverview() {
+    const lv = state.live;
+    if (!lv) return '<div class="nl-card">Cargando estado en vivo...</div>';
+    const eng = lv.engine;
+    const sum = lv.nanoliquidity_summary;
+    const feeds = lv.feeds || {};
+    const mods = lv.modalities || {};
+
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Centro de Operaciones — Inicio</h1>
+            <p>Hora Argentina: <span class="mono">${esc(lv.server_time_arg)}</span> · WebSocket: ${state.wsConnected ? chip("En vivo", "success") : chip("Reconectando", "warning")}</p>
+          </div>
+        </div>
+        ${!eng.alive ? `<div class="bh-alert bh-alert--danger"><strong>Motor detenido o sin latido reciente.</strong> Un motor detenido nunca opera ni se muestra como activo. Último latido: ${esc(fmtIsoArg(eng.heartbeat_utc))}</div>` : ""}
+        ${eng.lock_reason ? `<div class="bh-alert bh-alert--danger"><strong>Bloqueo de seguridad activo:</strong> ${esc(eng.lock_reason)}</div>` : ""}
+        ${lv.news && lv.news.blocked ? `<div class="bh-alert bh-alert--warning"><strong>Bloqueo por noticias / calendario:</strong> ${esc(lv.news.reason)}</div>` : ""}
+
+        <div class="nl-kpi-grid">
+          <div class="nl-kpi">
+            <div class="nl-kpi-label">Equity Global de la Cuenta</div>
+            <div class="nl-kpi-value mono">${fmtUsd(eng.equity)}</div>
+            <div class="nl-kpi-sub">Balance: ${fmtUsd(eng.balance)} · Margen libre: ${fmtUsd(eng.free_margin)}</div>
+          </div>
+          <div class="nl-kpi">
+            <div class="nl-kpi-label">Resultado Diario (Solo NanoLiquidity)</div>
+            <div class="nl-kpi-value mono ${sum.daily_realized_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(sum.daily_realized_usd)}</div>
+            <div class="nl-kpi-sub">Flotante NL: ${fmtUsd(sum.daily_floating_usd)} · Meta estadística: ${fmtUsd(sum.daily_target_usd)}</div>
+          </div>
+          <div class="nl-kpi">
+            <div class="nl-kpi-label">Resultado Acumulado (NanoLiquidity)</div>
+            <div class="nl-kpi-value mono ${sum.cumulative_realized_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(sum.cumulative_realized_usd)}</div>
+            <div class="nl-kpi-sub">Excluye otros bots y operaciones manuales</div>
+          </div>
+          <div class="nl-kpi">
+            <div class="nl-kpi-label">Presupuesto de Riesgo Disponible</div>
+            <div class="nl-kpi-value mono">${fmtUsd(sum.budget_remaining_usd)}</div>
+            <div class="nl-kpi-sub">Usado: ${fmtUsd(sum.budget_used_usd)} / ${fmtUsd(sum.budget_daily_usd)} · Expo. abierta: ${fmtUsd(sum.open_exposure_usd)} (Oro corr.: ${fmtUsd(sum.correlated_gold_exposure_usd)})</div>
+          </div>
+        </div>
+
+        <div class="nl-grid-3">
+          ${["GOLD_LIQUIDITY_TREND", "GOLD_LIQUIDITY_FREE", "NASDAQ_OPENING_RANGE"]
+            .map((id) => {
+              const m = mods[id] || { state: "SIN_DATOS", symbol: id.includes("NASDAQ") ? "NAS100" : "XAUUSD", enabled: true, narrative: "Esperando ciclo del motor." };
+              return `
+                <div class="nl-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <h3 style="margin:0">${esc(MODALITY_LABELS[id])}</h3>
+                    ${m.enabled ? chip(m.state, m.state === "POSITION_OPEN" ? "success" : m.state.includes("BLOCKED") || m.state === "DATA_UNAVAILABLE" ? "danger" : "brand") : chip("DESHABILITADA", "neutral")}
+                  </div>
+                  <div class="nl-narrative-box">${esc(m.narrative || "Sin actividad registrada.")}</div>
+                </div>`;
+            })
+            .join("")}
+        </div>
+
+        <div class="nl-grid-2">
+          <div class="nl-card">
+            <h3>Estado del Feed por Instrumento</h3>
+            <div class="overflow-x-auto custom-scrollbar">
+              <table class="nl-table">
+                <thead><tr><th>Instrumento</th><th>Estado</th><th>Bid / Ask</th><th>Spread (ticks)</th><th>Detalle</th></tr></thead>
+                <tbody>
+                  ${["XAUUSD", "NAS100"]
+                    .map((sym) => {
+                      const f = feeds[sym];
+                      if (!f) return `<tr><td><strong>${sym}</strong></td><td>${chip("SIN DATOS", "danger")}</td><td>—</td><td>—</td><td>Esperando motor</td></tr>`;
+                      return `<tr>
+                        <td><strong>${sym}</strong></td>
+                        <td>${f.feed_ok ? chip("OK", "success") : chip("BLOQUEADO", "danger")}</td>
+                        <td class="mono">${f.bid != null ? f.bid + " / " + f.ask : "—"}</td>
+                        <td class="mono">${f.spread_ticks != null ? f.spread_ticks : "—"}</td>
+                        <td>${esc(f.reason)}</td>
+                      </tr>`;
+                    })
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="nl-card">
+            <h3>Calendario Económico USD (Alto Impacto)</h3>
+            <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-subtle)">
+              Fuente: <strong>${esc(lv.news?.health?.source || "N/D")}</strong> · Estado: ${chip(lv.news?.health?.status || "N/D", lv.news?.health?.status === "OK" ? "success" : "danger")} · Última sync: ${esc(fmtIsoArg(lv.news?.health?.last_success_utc))}
+            </p>
+            <div class="overflow-x-auto custom-scrollbar">
+              <table class="nl-table">
+                <thead><tr><th>Evento</th><th>Hora ARG</th><th>Impacto</th><th>Previsión</th></tr></thead>
+                <tbody>
+                  ${(lv.news?.upcoming || []).length
+                    ? lv.news.upcoming.slice(0, 6).map((ev) => `<tr><td><strong>${esc(ev.title)}</strong></td><td class="mono">${esc(ev.time_arg)}</td><td>${chip(ev.impact, "danger")}</td><td class="mono">${esc(ev.forecast || "—")}</td></tr>`).join("")
+                    : `<tr><td colspan="4">No hay eventos USD de alto impacto en la ventana próxima registrada.</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="nl-card">
+          <h3>Posiciones Abiertas de NanoLiquidity (${(lv.open_positions || []).length} / 3 máx.)</h3>
+          ${renderOpenPositionsTable(lv.open_positions || [], false)}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLive() {
+    const lv = state.live;
+    if (!lv) return '<div class="nl-card">Cargando operativa en vivo...</div>';
+    const mods = lv.modalities || {};
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Operativa en Vivo</h1>
+            <p>Seguimiento determinista de estados, niveles relevantes y narrativa comprensible por modalidad.</p>
+          </div>
+        </div>
+        <div class="nl-grid-3">
+          ${["GOLD_LIQUIDITY_TREND", "GOLD_LIQUIDITY_FREE", "NASDAQ_OPENING_RANGE"]
+            .map((id) => {
+              const m = mods[id] || {};
+              const setup = m.current_setup;
+              const lvls = m.relevant_levels || [];
+              return `
+                <div class="nl-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <h3 style="margin:0">${esc(MODALITY_LABELS[id])}</h3>
+                    ${chip(m.state || "SIN_DATOS", "brand")}
+                  </div>
+                  <div class="nl-narrative-box">${esc(m.narrative || "Esperando evaluación del motor.")}</div>
+                  <dl class="nl-kv">
+                    <div class="nl-kv-item"><dt>Instrumento</dt><dd>${esc(m.symbol || "—")}</dd></div>
+                    <div class="nl-kv-item"><dt>Presupuesto Disp.</dt><dd class="mono">${fmtUsd(m.budget_remaining_usd)}</dd></div>
+                    ${m.h1_context ? `<div class="nl-kv-item"><dt>Estructura H1</dt><dd>${esc(m.h1_context.bias)}</dd></div>` : ""}
+                    ${m.m15_context ? `<div class="nl-kv-item"><dt>Contexto M15</dt><dd>${esc(m.m15_context.bias)}</dd></div>` : ""}
+                    ${m.opening_range ? `<div class="nl-kv-item"><dt>Opening Range NY</dt><dd class="mono">${m.opening_range.or_low != null ? m.opening_range.or_low + " - " + m.opening_range.or_high : m.opening_range.status}</dd></div>` : ""}
+                  </dl>
+                  ${
+                    setup
+                      ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle);font-size:12.5px;">
+                          <strong>Setup actual:</strong> <span class="mono">${esc(setup.setup_id)}</span> (${esc(setup.direction)})<br/>
+                          ${setup.swept_level ? "Nivel barrido: <strong>" + esc(setup.swept_level) + "</strong> · Extremo: <span class='mono'>" + setup.sweep_extreme + "</span><br/>" : ""}
+                          ${setup.breakout_level ? "Nivel ruptura ORB: <span class='mono'>" + setup.breakout_level + "</span><br/>" : ""}
+                          ${setup.mss_level ? "Nivel MSS: <span class='mono'>" + setup.mss_level + "</span><br/>" : ""}
+                          ${setup.time_remaining_sec != null ? "Tiempo restante de etapa: <strong>" + fmtDur(setup.time_remaining_sec) + "</strong>" : ""}
+                        </div>`
+                      : ""
+                  }
+                  <div style="margin-top:12px;">
+                    <div style="font-size:12px;font-weight:600;color:var(--text-subtle);margin-bottom:6px;">Niveles disponibles (${lvls.length})</div>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                      ${lvls.slice(0, 8).map((l) => chip((l.merged_labels || [l.level_type]).join("/") + ": " + l.price, l.direction_side === "HIGH" ? "danger" : "info")).join("") || '<span style="font-size:12px;color:var(--text-muted)">Sin niveles disponibles</span>'}
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCharts() {
+    const p = state.chartParams;
+    const ov = state.chartOverlays;
+    const cd = state.chartData;
+    const trades = cd ? cd.trades || [] : [];
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Gráficos Interactivos</h1>
+            <p>Velas reales MT5 con niveles de liquidez, sesiones, Opening Range, pivotes y reconstrucción exacta de operaciones sin niveles futuros.</p>
+          </div>
+          <div class="nl-toolbar">
+            <select id="ch-symbol" class="nl-select">
+              <option value="XAUUSD" ${p.symbol === "XAUUSD" ? "selected" : ""}>XAUUSD</option>
+              <option value="NAS100" ${p.symbol === "NAS100" ? "selected" : ""}>NAS100</option>
+            </select>
+            <select id="ch-tf" class="nl-select">
+              ${["M1", "M5", "M15", "H1"].map((tf) => `<option value="${tf}" ${p.timeframe === tf ? "selected" : ""}>${tf}</option>`).join("")}
+            </select>
+            <select id="ch-mod" class="nl-select">
+              ${Object.entries(MODALITY_LABELS).map(([k, lbl]) => `<option value="${k}" ${p.modality === k ? "selected" : ""}>${lbl}</option>`).join("")}
+            </select>
+            <select id="ch-trade" class="nl-select">
+              <option value="">Tiempo real (sin replay)</option>
+              ${trades.map((t) => `<option value="${t.position_id}" ${String(p.trade_id) === String(t.position_id) ? "selected" : ""}>Replay #${t.position_id} (${t.direction} ${fmtUsd(t.net_pnl)})</option>`).join("")}
+            </select>
+            <button id="ch-reload" class="bh-btn bh-btn-primary bh-btn-small">Actualizar</button>
+          </div>
+        </div>
+        <div class="nl-card" style="padding:14px 18px;">
+          <div class="nl-toolbar" style="margin-bottom:12px;">
+            <label><input type="checkbox" class="ch-ov" data-ov="levels" ${ov.levels ? "checked" : ""}/> PDH/PDL y Sesiones</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="sessions" ${ov.sessions ? "checked" : ""}/> Rangos en formación</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="orb" ${ov.orb ? "checked" : ""}/> Opening Range NAS100</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="pivots" ${ov.pivots ? "checked" : ""}/> Pivotes 2+2</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="setups" ${ov.setups ? "checked" : ""}/> Barridos / MSS / Rupturas</label>
+          </div>
+          ${cd && cd.mt5_error ? `<div class="bh-alert bh-alert--warning" style="margin-bottom:10px">${esc(cd.mt5_error)}</div>` : ""}
+          <div id="nl-main-chart" class="nl-chart-box"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOpenPositionsTable(rows, allowClose) {
+    if (!rows.length) return '<p style="margin:0;color:var(--text-subtle);font-size:13px;">No hay posiciones abiertas de NanoLiquidity en este momento.</p>';
+    return `
+      <div class="overflow-x-auto custom-scrollbar">
+        <table class="nl-table min-w-1000">
+          <thead>
+            <tr>
+              <th>Ticket</th><th>Modalidad</th><th>Símbolo</th><th>Dir</th><th>Vol</th>
+              <th>Entrada</th><th>SL / TP</th><th>Flotante</th><th>Riesgo / RR</th>
+              <th>MFE / MAE</th><th>Duración</th><th>Motivo entrada</th>
+              ${allowClose ? "<th>Acción</th>" : ""}
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(
+                (p) => `
+              <tr>
+                <td class="mono">#${p.position_id}</td>
+                <td>${esc(MODALITY_LABELS[p.modality] || p.modality)}</td>
+                <td><strong>${esc(p.symbol)}</strong></td>
+                <td>${chip(p.direction, p.direction === "BUY" ? "success" : "danger")}</td>
+                <td class="mono">${p.volume}</td>
+                <td class="mono">${p.entry_price}<br/><small style="color:var(--text-muted)">${esc(p.open_time_arg || fmtTsArg(p.open_time_utc))}</small></td>
+                <td class="mono">SL ${p.sl_current}<br/>TP ${p.tp_current}</td>
+                <td class="mono ${p.net_pnl >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(p.net_pnl)}</td>
+                <td class="mono">${fmtUsd(p.risk_usd)}<br/>${Number(p.fill_rr).toFixed(2)}R</td>
+                <td class="mono">${fmtUsd(p.mfe_usd)} / ${fmtUsd(p.mae_usd)}<br/><small>${esc(p.excursion_quality)}</small></td>
+                <td class="mono">${fmtDur(p.duration_live_seconds)}</td>
+                <td style="max-width:220px;font-size:12px;">${esc(p.entry_reason)}</td>
+                ${allowClose ? `<td><button class="bh-btn bh-btn-danger bh-btn-small nl-close-one" data-pid="${p.position_id}">Cerrar</button></td>` : ""}
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderPositions() {
+    const lv = state.live;
+    const rows = lv ? lv.open_positions || [] : [];
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Posiciones Abiertas</h1>
+            <p>Exclusivo NanoLiquidity (Magic 26120101–26120103). Cierre manual con confirmación explícita.</p>
+          </div>
+        </div>
+        <div class="nl-card">${renderOpenPositionsTable(rows, true)}</div>
+      </div>
+    `;
+  }
+
+  function renderHistory() {
+    const hp = state.historyParams;
+    const hd = state.historyData;
+    const s = hd ? hd.summary : null;
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Historial y Rendimiento</h1>
+            <p>Contabilidad exclusiva NanoLiquidity (corte diario 00:00 America/Argentina/Buenos_Aires).</p>
+          </div>
+        </div>
+        <div class="nl-card">
+          <div class="nl-toolbar">
+            <select id="hs-preset" class="nl-select">
+              <option value="today" ${hp.preset === "today" ? "selected" : ""}>Hoy</option>
+              <option value="yesterday" ${hp.preset === "yesterday" ? "selected" : ""}>Ayer</option>
+              <option value="7d" ${hp.preset === "7d" ? "selected" : ""}>Últimos 7 días</option>
+              <option value="30d" ${hp.preset === "30d" ? "selected" : ""}>Últimos 30 días</option>
+              <option value="month" ${hp.preset === "month" ? "selected" : ""}>Mes actual</option>
+              <option value="all" ${hp.preset === "all" ? "selected" : ""}>Desde el inicio</option>
+              <option value="custom" ${hp.preset === "custom" ? "selected" : ""}>Rango personalizado</option>
+            </select>
+            ${hp.preset === "custom" ? `<input id="hs-from" type="date" class="nl-input" value="${esc(hp.from)}"/><input id="hs-to" type="date" class="nl-input" value="${esc(hp.to)}"/>` : ""}
+            <select id="hs-sym" class="nl-select"><option value="">Todos los símbolos</option><option value="XAUUSD" ${hp.symbol === "XAUUSD" ? "selected" : ""}>XAUUSD</option><option value="NAS100" ${hp.symbol === "NAS100" ? "selected" : ""}>NAS100</option></select>
+            <select id="hs-mod" class="nl-select"><option value="">Todas las modalidades</option>${Object.entries(MODALITY_LABELS).map(([k, l]) => `<option value="${k}" ${hp.modality === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+            <select id="hs-dir" class="nl-select"><option value="">BUY y SELL</option><option value="BUY" ${hp.direction === "BUY" ? "selected" : ""}>BUY</option><option value="SELL" ${hp.direction === "SELL" ? "selected" : ""}>SELL</option></select>
+            <select id="hs-res" class="nl-select"><option value="">Todos los resultados</option><option value="WIN" ${hp.result_filter === "WIN" ? "selected" : ""}>Ganadoras</option><option value="LOSS" ${hp.result_filter === "LOSS" ? "selected" : ""}>Perdedoras</option></select>
+            <button id="hs-apply" class="bh-btn bh-btn-primary bh-btn-small">Consultar</button>
+          </div>
+        </div>
+        ${
+          s
+            ? `
+          <div class="nl-kpi-grid">
+            <div class="nl-kpi"><div class="nl-kpi-label">Neto Posiciones Cerradas</div><div class="nl-kpi-value mono ${s.net_positions_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(s.net_positions_usd)}</div><div class="nl-kpi-sub">Flujo de caja período (deals): ${fmtUsd(s.net_cashflow_period_usd)}</div></div>
+            <div class="nl-kpi"><div class="nl-kpi-label">Ganancia / Pérdida Bruta</div><div class="nl-kpi-value mono">${fmtUsd(s.gross_profit_usd)} / -${fmtUsd(s.gross_loss_usd)}</div><div class="nl-kpi-sub">Costos (comisión/swap/fee): ${fmtUsd(s.costs_usd)}</div></div>
+            <div class="nl-kpi"><div class="nl-kpi-label">Cerradas (TP / SL / Otros)</div><div class="nl-kpi-value mono">${s.closed_count}</div><div class="nl-kpi-sub">TP: ${s.tp_count} · SL: ${s.sl_count} · Sem: ${s.weekly_close_count} · Man: ${s.manual_close_count} · Corr: ${s.corrective_count}</div></div>
+            <div class="nl-kpi"><div class="nl-kpi-label">Win Rate / Profit Factor</div><div class="nl-kpi-value mono">${s.win_rate_pct != null ? s.win_rate_pct + "%" : "N/D"} · ${s.profit_factor != null ? s.profit_factor : "N/D"}</div><div class="nl-kpi-sub">Expectativa: ${s.expectancy_usd != null ? fmtUsd(s.expectancy_usd) : "N/D"} · RR ef.: ${s.effective_rr != null ? s.effective_rr + "R" : "N/D"}</div></div>
+            <div class="nl-kpi"><div class="nl-kpi-label">R Acumuladas / Drawdown Máx.</div><div class="nl-kpi-value mono">${s.cumulative_r}R / ${fmtUsd(s.max_drawdown_usd)}</div><div class="nl-kpi-sub">Duración prom.: ${fmtDur(s.avg_duration_seconds)} · Prom G/P: ${s.avg_win_usd != null ? fmtUsd(s.avg_win_usd) : "N/D"} / ${s.avg_loss_usd != null ? fmtUsd(s.avg_loss_usd) : "N/D"}</div></div>
+          </div>
+          <div class="nl-card"><h3>Curva de Resultado Acumulado</h3><div id="nl-equity-curve" class="nl-curve-box"></div></div>
+          <div class="nl-card">
+            <h3>Resultado por Jornada (ARG)</h3>
+            <div class="overflow-x-auto custom-scrollbar">
+              <table class="nl-table">
+                <thead><tr><th>Fecha ARG</th><th>Cerradas</th><th>Resultado Posiciones</th><th>Flujo Caja Período</th></tr></thead>
+                <tbody>${(hd.daily || []).map((d) => `<tr><td class="mono">${d.date}</td><td class="mono">${d.closed_count}</td><td class="mono ${d.positions_net_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(d.positions_net_usd)}</td><td class="mono">${fmtUsd(d.cashflow_net_usd)}</td></tr>`).join("") || '<tr><td colspan="4">Sin datos en el período</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>
+          <div class="nl-card">
+            <h3>Operaciones Cerradas (${hd.positions.length})</h3>
+            <div class="overflow-x-auto custom-scrollbar">
+              <table class="nl-table min-w-1000">
+                <thead><tr><th>ID</th><th>Modalidad</th><th>Símbolo</th><th>Dir</th><th>Entrada</th><th>Cierre</th><th>Vol</th><th>Riesgo / RR</th><th>Neto</th><th>Motivo Cierre</th><th>MFE / MAE</th></tr></thead>
+                <tbody>${hd.positions.map((p) => `<tr><td class="mono">#${p.position_id}</td><td>${esc(MODALITY_LABELS[p.modality] || p.modality)}</td><td>${esc(p.symbol)}</td><td>${chip(p.direction, p.direction === "BUY" ? "success" : "danger")}</td><td class="mono">${p.entry_price}<br/><small>${fmtTsArg(p.open_time_utc)}</small></td><td class="mono">${p.exit_price || "—"}<br/><small>${fmtTsArg(p.close_time_utc)}</small></td><td class="mono">${p.volume}</td><td class="mono">${fmtUsd(p.risk_usd)} / ${Number(p.fill_rr).toFixed(2)}R</td><td class="mono ${p.net_pnl >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(p.net_pnl)}</td><td>${chip(p.close_reason, p.close_reason === "TP" ? "success" : p.close_reason === "SL" ? "danger" : "warning")}</td><td class="mono">${fmtUsd(p.mfe_usd)} / ${fmtUsd(p.mae_usd)}</td></tr>`).join("") || '<tr><td colspan="11">Sin operaciones cerradas en este período.</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>`
+            : '<div class="nl-card">Cargando historial...</div>'
+        }
+      </div>
+    `;
+  }
+
+  function renderComparisons() {
+    const cd = state.compData;
+    const renderTable = (rows, labelCol) => `
+      <div class="overflow-x-auto custom-scrollbar">
+        <table class="nl-table">
+          <thead><tr><th>${labelCol}</th><th>Muestra (n)</th><th>Win Rate</th><th>Profit Factor</th><th>Neto USD</th><th>R Acum.</th></tr></thead>
+          <tbody>${(rows || []).map((r) => `<tr><td><strong>${esc(r.key || MODALITY_LABELS[r.modality] || r.modality)}</strong></td><td class="mono">${r.closed_count}</td><td class="mono">${r.win_rate_pct != null ? r.win_rate_pct + "%" : "N/D"}</td><td class="mono">${r.profit_factor != null ? r.profit_factor : "N/D"}</td><td class="mono ${r.net_positions_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(r.net_positions_usd)}</td><td class="mono">${r.cumulative_r}R</td></tr>`).join("") || '<tr><td colspan="6">Sin muestra</td></tr>'}</tbody>
+        </table>
+      </div>`;
+
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div><h1>Comparativas Experimentales y Analíticas</h1><p>Señales detectadas vs operaciones realmente ejecutadas, con tamaño de muestra visible.</p></div>
+          <div class="nl-toolbar">
+            <select id="cp-preset" class="nl-select">
+              <option value="all" ${state.compPreset === "all" ? "selected" : ""}>Desde el inicio</option>
+              <option value="today" ${state.compPreset === "today" ? "selected" : ""}>Hoy</option>
+              <option value="7d" ${state.compPreset === "7d" ? "selected" : ""}>Últimos 7 días</option>
+              <option value="30d" ${state.compPreset === "30d" ? "selected" : ""}>Últimos 30 días</option>
+            </select>
+            <button id="cp-reload" class="bh-btn bh-btn-primary bh-btn-small">Actualizar</button>
+          </div>
+        </div>
+        ${
+          cd
+            ? `
+          <div class="nl-card">
+            <h3>Por Modalidad (Señales vs Operaciones Reales)</h3>
+            <div class="overflow-x-auto custom-scrollbar">
+              <table class="nl-table min-w-900">
+                <thead><tr><th>Modalidad</th><th>Señales Detectadas</th><th>Señales Aceptadas</th><th>Rechazadas</th><th>Operaciones Cerradas (n)</th><th>Win Rate</th><th>Profit Factor</th><th>Neto USD</th><th>R Acum.</th></tr></thead>
+                <tbody>${cd.by_modality.map((m) => `<tr><td><strong>${esc(MODALITY_LABELS[m.modality] || m.modality)}</strong></td><td class="mono">${m.signals_detected}</td><td class="mono">${m.signals_accepted}</td><td class="mono">${m.signals_rejected}</td><td class="mono">${m.closed_count}</td><td class="mono">${m.win_rate_pct != null ? m.win_rate_pct + "%" : "N/D"}</td><td class="mono">${m.profit_factor != null ? m.profit_factor : "N/D"}</td><td class="mono ${m.net_positions_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(m.net_positions_usd)}</td><td class="mono">${m.cumulative_r}R</td></tr>`).join("")}</tbody>
+              </table>
+            </div>
+          </div>
+          <div class="nl-card">
+            <h3>Comparativa V1 vs V2 (Señales Comunes y Filtro H1)</h3>
+            <div class="nl-kpi-grid">
+              <div class="nl-kpi"><div class="nl-kpi-label">Señales Comunes V1 / V2</div><div class="nl-kpi-value mono">${cd.v1_v2_common_signals.common_count}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Aceptadas en V1 / V2</div><div class="nl-kpi-value mono">${cd.v1_v2_common_signals.v1_accepted_common} / ${cd.v1_v2_common_signals.v2_accepted_common}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Rechazadas Solo por Sesgo H1</div><div class="nl-kpi-value mono">${cd.v1_v2_common_signals.rejected_only_by_h1_count}</div></div>
+            </div>
+          </div>
+          <div class="nl-grid-2">
+            <div class="nl-card"><h3>BUY vs SELL</h3>${renderTable(cd.by_direction, "Dirección")}</div>
+            <div class="nl-card"><h3>Por Sesión</h3>${renderTable(cd.by_session, "Sesión")}</div>
+            <div class="nl-card"><h3>Por Día de Semana</h3>${renderTable(cd.by_weekday, "Día")}</div>
+            <div class="nl-card"><h3>Por Nivel de Liquidez</h3>${renderTable(cd.by_liquidity_level, "Nivel")}</div>
+          </div>`
+            : '<div class="nl-card">Cargando comparativas...</div>'
+        }
+      </div>
+    `;
+  }
+
+  function renderSettings() {
+    const cd = state.configData;
+    if (!cd) return '<div class="nl-card">Cargando configuración...</div>';
+    const c = cd.config;
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div>
+            <h1>Configuración y Control</h1>
+            <p>Validación en backend y guardado atómico. Los cambios no modifican SL, TP ni riesgo de posiciones abiertas.</p>
+          </div>
+        </div>
+        <form id="cfg-form" class="nl-card">
+          <h3>Modalidades Operativas</h3>
+          <div class="nl-toolbar" style="margin-bottom:18px;">
+            ${Object.entries(MODALITY_LABELS).map(([k, l]) => `<label><input type="checkbox" id="cfg-mod-${k}" ${c.modalities[k].enabled ? "checked" : ""}/> ${l} (Magic ${c.modalities[k].magic})</label>`).join("")}
+          </div>
+          <h3>Gestión de Riesgo</h3>
+          <div class="nl-form-grid" style="margin-bottom:18px;">
+            <div class="nl-form-group"><label>Riesgo por operación (USD)</label><input id="cfg-risk-trade" type="number" step="0.5" class="nl-input" value="${c.risk.max_risk_per_trade_usd}"/></div>
+            <div class="nl-form-group"><label>Presupuesto diario global (USD)</label><input id="cfg-risk-daily" type="number" step="1" class="nl-input" value="${c.risk.daily_loss_budget_usd}"/></div>
+            <div class="nl-form-group"><label>Exposición simultánea máx. (USD)</label><input id="cfg-risk-exp" type="number" step="1" class="nl-input" value="${c.risk.max_simultaneous_exposure_usd}"/></div>
+            <div class="nl-form-group"><label>Objetivo promedio diario (USD)</label><input id="cfg-risk-target" type="number" step="1" class="nl-input" value="${c.risk.daily_target_usd}"/></div>
+          </div>
+          <h3>Noticias, Cierre Semanal y Ejecución</h3>
+          <div class="nl-form-grid" style="margin-bottom:18px;">
+            <div class="nl-form-group"><label>Bloqueo antes noticia (min >=15)</label><input id="cfg-news-before" type="number" class="nl-input" value="${c.news.block_before_minutes}"/></div>
+            <div class="nl-form-group"><label>Bloqueo después noticia (min >=15)</label><input id="cfg-news-after" type="number" class="nl-input" value="${c.news.block_after_minutes}"/></div>
+            <div class="nl-form-group"><label>Bloqueo entradas antes cierre sem. (min)</label><input id="cfg-wc-block" type="number" class="nl-input" value="${c.weekly_close.block_entries_before_minutes}"/></div>
+            <div class="nl-form-group"><label>Cierre obligatorio antes cierre sem. (min)</label><input id="cfg-wc-force" type="number" class="nl-input" value="${c.weekly_close.force_close_before_minutes}"/></div>
+            <div class="nl-form-group"><label>Comisión RT XAUUSD (USD/lot)</label><input id="cfg-comm-xau" type="number" step="0.01" class="nl-input" value="${c.execution.commission_round_trip_per_lot.XAUUSD}"/></div>
+            <div class="nl-form-group"><label>Comisión RT NAS100 (USD/lot)</label><input id="cfg-comm-nas" type="number" step="0.01" class="nl-input" value="${c.execution.commission_round_trip_per_lot.NAS100}"/></div>
+            <div class="nl-form-group"><label>Reserva slippage XAUUSD (ticks)</label><input id="cfg-slip-xau" type="number" class="nl-input" value="${c.execution.slippage_buffer_ticks.XAUUSD}"/></div>
+            <div class="nl-form-group"><label>Reserva slippage NAS100 (ticks)</label><input id="cfg-slip-nas" type="number" class="nl-input" value="${c.execution.slippage_buffer_ticks.NAS100}"/></div>
+            <div class="nl-form-group"><label>Tolerancia retesteo (ticks)</label><input id="cfg-ret-tol" type="number" class="nl-input" value="${c.execution.retest_tolerance_ticks}"/></div>
+            <div class="nl-form-group"><label>Máx. edad cotización (seg)</label><input id="cfg-quote-age" type="number" step="0.5" class="nl-input" value="${c.execution.max_quote_age_seconds}"/></div>
+          </div>
+          <button type="submit" class="bh-btn bh-btn-primary">Guardar configuración atómicamente</button>
+        </form>
+        <div class="nl-card">
+          <h3>Historial de Cambios de Configuración</h3>
+          <div class="overflow-x-auto custom-scrollbar">
+            <table class="nl-table">
+              <thead><tr><th>Fecha ARG</th><th>Actor</th><th>Nota</th></tr></thead>
+              <tbody>${(cd.history || []).map((h) => `<tr><td class="mono">${fmtIsoArg(h.ts_utc)}</td><td>${esc(h.actor)}</td><td>${esc(h.note)}</td></tr>`).join("") || '<tr><td colspan="3">Sin modificaciones registradas</td></tr>'}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAudit() {
+    const ap = state.auditParams;
+    const ad = state.auditData;
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div><h1>Auditoría y Logs</h1><p>Registro determinista de señales, confirmaciones, invalidaciones, errores MT5, reconciliaciones y cambios.</p></div>
+          <div class="nl-toolbar">
+            <select id="au-level" class="nl-select"><option value="">Todos los niveles</option><option value="INFO" ${ap.level === "INFO" ? "selected" : ""}>INFO</option><option value="WARN" ${ap.level === "WARN" ? "selected" : ""}>WARN</option><option value="ERROR" ${ap.level === "ERROR" ? "selected" : ""}>ERROR</option><option value="CRITICAL" ${ap.level === "CRITICAL" ? "selected" : ""}>CRITICAL</option></select>
+            <input id="au-q" type="text" class="nl-input" placeholder="Buscar texto..." value="${esc(ap.q)}"/>
+            <button id="au-filter" class="bh-btn bh-btn-primary bh-btn-small">Filtrar</button>
+          </div>
+        </div>
+        <div class="nl-card">
+          <div class="overflow-x-auto custom-scrollbar">
+            <table class="nl-table min-w-900">
+              <thead><tr><th>Fecha ARG</th><th>Nivel</th><th>Categoría</th><th>Modalidad</th><th>Símbolo</th><th>Mensaje</th></tr></thead>
+              <tbody>
+                ${(ad?.events || []).map((ev) => `<tr><td class="mono">${fmtIsoArg(ev.ts_utc)}</td><td>${chip(ev.level, ev.level === "CRITICAL" || ev.level === "ERROR" ? "danger" : ev.level === "WARN" ? "warning" : "info")}</td><td class="mono">${esc(ev.category)}</td><td>${esc(ev.modality || "—")}</td><td>${esc(ev.symbol || "—")}</td><td>${esc(ev.message)}</td></tr>`).join("") || '<tr><td colspan="6">Sin eventos registrados</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderExports() {
+    const ep = state.exportPeriod;
+    const qs = "preset=" + encodeURIComponent(ep.preset) + "&from=" + encodeURIComponent(ep.from) + "&to=" + encodeURIComponent(ep.to);
+    const items = [
+      { kind: "trades.csv", title: "Historial de Operaciones (CSV)", desc: "Posiciones cerradas con entrada, salida, costos, MFE/MAE y motivo." },
+      { kind: "deals.csv", title: "Deals MT5 (CSV)", desc: "Ejecuciones individuales de entrada/salida y comisiones." },
+      { kind: "signals.csv", title: "Señales Evaluadas (CSV)", desc: "Señales aceptadas y descartadas con motivo exacto." },
+      { kind: "setups.json", title: "Setups y Transiciones (JSON)", desc: "Máquina de estados completa y reconstrucción retrospectiva." },
+      { kind: "stats.json", title: "Estadísticas y Comparativas (JSON)", desc: "Métricas matemáticas completas por modalidad, sesión y horario." },
+      { kind: "config.json", title: "Configuración y Versiones (JSON)", desc: "Parámetros activos e historial de modificaciones." },
+      { kind: "audit.json", title: "Informe de Auditoría (JSON)", desc: "Estado del motor, salud de noticias, intentos de ejecución y logs." },
+      { kind: "diagnostic.zip", title: "Paquete Completo de Diagnóstico (ZIP)", desc: "Evidencia integral reproducible sin contraseñas, tokens ni credenciales." },
+    ];
+    return `
+      <div class="nl-page">
+        <div class="nl-page-head">
+          <div><h1>Exportaciones y Diagnóstico</h1><p>Descargue evidencia auditable por período sin exponer credenciales.</p></div>
+          <div class="nl-toolbar">
+            <select id="ex-preset" class="nl-select">
+              <option value="all" ${ep.preset === "all" ? "selected" : ""}>Desde el inicio</option>
+              <option value="today" ${ep.preset === "today" ? "selected" : ""}>Hoy</option>
+              <option value="yesterday" ${ep.preset === "yesterday" ? "selected" : ""}>Ayer</option>
+              <option value="7d" ${ep.preset === "7d" ? "selected" : ""}>Últimos 7 días</option>
+              <option value="30d" ${ep.preset === "30d" ? "selected" : ""}>Últimos 30 días</option>
+            </select>
+          </div>
+        </div>
+        <div class="nl-grid-3">
+          ${items.map((it) => `<div class="nl-card"><h3>${it.title}</h3><p style="font-size:13px;color:var(--text-subtle);margin:0 0 14px">${it.desc}</p><a class="bh-btn bh-btn-primary bh-btn-small" style="text-decoration:none" href="/api/export/${it.kind}?${qs}">Descargar ${it.kind}</a></div>`).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderModal() {
+    if (!state.modal) return "";
+    return `
+      <div class="nl-modal-backdrop" id="nl-modal-bg">
+        <div class="nl-modal">
+          <h3>${esc(state.modal.title)}</h3>
+          <p style="font-size:13.5px;line-height:1.5;color:var(--text-subtle)">${esc(state.modal.description)}</p>
+          <div class="nl-form-group" style="margin:14px 0">
+            <label>Escriba <strong>${esc(state.modal.keyword)}</strong> para confirmar:</label>
+            <input id="nl-modal-input" type="text" class="nl-input" placeholder="${esc(state.modal.keyword)}"/>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button id="nl-modal-cancel" class="bh-btn bh-btn-secondary">Cancelar</button>
+            <button id="nl-modal-confirm" class="bh-btn bh-btn-danger">Confirmar</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindShellHandlers() {
+    document.querySelectorAll("[data-nav]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.preventDefault();
+        state.screen = el.getAttribute("data-nav");
+        render();
+      });
+    });
+
+    const colBtn = document.getElementById("nl-collapse-btn");
+    if (colBtn) {
+      colBtn.addEventListener("click", () => {
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        localStorage.setItem("nl-sidebar-plegado", state.sidebarCollapsed ? "1" : "0");
+        render();
+      });
+    }
+
+    const themeBtn = document.getElementById("nl-theme-btn");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        state.theme = state.theme === "dark" ? "light" : "dark";
+        localStorage.setItem("nl-theme", state.theme);
+        applyThemeAndPalette();
+        render();
+      });
+    }
+
+    const palBtn = document.getElementById("nl-palette-btn");
+    const palMenu = document.getElementById("nl-palette-menu");
+    if (palBtn && palMenu) {
+      palBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        palMenu.classList.toggle("hidden");
+      });
+      palMenu.querySelectorAll("[data-palette]").forEach((opt) => {
+        opt.addEventListener("click", () => {
+          state.palette = opt.getAttribute("data-palette");
+          localStorage.setItem("nl-palette", state.palette);
+          applyThemeAndPalette();
+          palMenu.classList.add("hidden");
+          toast("Paleta aplicada", "ok");
+        });
+      });
+    }
+
+    const pauseBtn = document.getElementById("nl-pause-btn");
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", async () => {
+        const paused = state.live && (state.live.engine.pause_new_entries || state.live.engine.operational_mode === "PAUSED");
+        try {
+          await api(paused ? "/api/engine/resume" : "/api/engine/pause", { method: "POST", body: "{}" });
+          state.live = await api("/api/overview");
+          toast(paused ? "Entradas reanudadas" : "Nuevas entradas pausadas", "ok");
+          updateLiveDom();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    }
+
+    const closeAllBtn = document.getElementById("nl-close-all-btn");
+    if (closeAllBtn) {
+      closeAllBtn.addEventListener("click", () => {
+        state.modal = {
+          title: "Cerrar todas las posiciones de NanoLiquidity",
+          description: "Esta acción cerrará exclusivamente las posiciones abiertas por NanoLiquidity (nunca posiciones ajenas) y verificará el cierre en MT5.",
+          keyword: "CERRAR TODAS",
+          onConfirm: async (txt) => {
+            const res = await api("/api/positions/close-all", { method: "POST", body: JSON.stringify({ confirm_text: txt }) });
+            toast("Cierre total ejecutado (" + (res.results || []).length + " posiciones)", "ok");
+            state.live = await api("/api/overview");
+          },
+        };
+        render();
+      });
+    }
+
+    const logoutBtn = document.getElementById("nl-logout-btn");
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", async () => {
+        await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+        disconnectWS();
+        state.auth.authenticated = false;
+        render();
+      });
+    }
+
+    if (state.modal) {
+      document.getElementById("nl-modal-cancel")?.addEventListener("click", () => { state.modal = null; render(); });
+      document.getElementById("nl-modal-confirm")?.addEventListener("click", async () => {
+        const txt = document.getElementById("nl-modal-input").value;
+        try {
+          await state.modal.onConfirm(txt);
+          state.modal = null;
+          render();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    }
+
+    bindScreenHandlers();
+  }
+
+  function bindScreenHandlers() {
+    document.querySelectorAll(".nl-close-one").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = Number(btn.getAttribute("data-pid"));
+        state.modal = {
+          title: "Cerrar posición #" + pid,
+          description: "Se enviará orden de cierre al mercado en MT5 exclusivamente para la posición #" + pid + " de NanoLiquidity.",
+          keyword: "CERRAR",
+          onConfirm: async (txt) => {
+            const res = await api("/api/positions/close", { method: "POST", body: JSON.stringify({ position_id: pid, confirm_text: txt }) });
+            toast(res.message, "ok");
+            state.live = await api("/api/overview");
+          },
+        };
+        render();
+      });
+    });
+
+    if (state.screen === "charts") {
+      document.getElementById("ch-reload")?.addEventListener("click", async () => {
+        state.chartParams.symbol = document.getElementById("ch-symbol").value;
+        state.chartParams.timeframe = document.getElementById("ch-tf").value;
+        state.chartParams.modality = document.getElementById("ch-mod").value;
+        state.chartParams.trade_id = document.getElementById("ch-trade").value;
+        await fetchChartData();
+      });
+      document.querySelectorAll(".ch-ov").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          state.chartOverlays[cb.getAttribute("data-ov")] = cb.checked;
+          if (state.chartData && window.renderFinancialChart) {
+            window.renderFinancialChart("nl-main-chart", state.chartData, state.chartOverlays);
+          }
+        });
+      });
+    }
+
+    if (state.screen === "history") {
+      document.getElementById("hs-preset")?.addEventListener("change", (e) => {
+        state.historyParams.preset = e.target.value;
+        render();
+      });
+      document.getElementById("hs-apply")?.addEventListener("click", async () => {
+        state.historyParams.preset = document.getElementById("hs-preset").value;
+        if (state.historyParams.preset === "custom") {
+          state.historyParams.from = document.getElementById("hs-from").value;
+          state.historyParams.to = document.getElementById("hs-to").value;
+        }
+        state.historyParams.symbol = document.getElementById("hs-sym").value;
+        state.historyParams.modality = document.getElementById("hs-mod").value;
+        state.historyParams.direction = document.getElementById("hs-dir").value;
+        state.historyParams.result_filter = document.getElementById("hs-res").value;
+        await fetchHistoryData();
+      });
+    }
+
+    if (state.screen === "comparisons") {
+      document.getElementById("cp-reload")?.addEventListener("click", async () => {
+        state.compPreset = document.getElementById("cp-preset").value;
+        await fetchComparisonsData();
+      });
+    }
+
+    if (state.screen === "settings") {
+      document.getElementById("cfg-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const patch = {
+          modalities: {
+            GOLD_LIQUIDITY_TREND: { enabled: document.getElementById("cfg-mod-GOLD_LIQUIDITY_TREND").checked },
+            GOLD_LIQUIDITY_FREE: { enabled: document.getElementById("cfg-mod-GOLD_LIQUIDITY_FREE").checked },
+            NASDAQ_OPENING_RANGE: { enabled: document.getElementById("cfg-mod-NASDAQ_OPENING_RANGE").checked },
+          },
+          risk: {
+            max_risk_per_trade_usd: Number(document.getElementById("cfg-risk-trade").value),
+            daily_loss_budget_usd: Number(document.getElementById("cfg-risk-daily").value),
+            max_simultaneous_exposure_usd: Number(document.getElementById("cfg-risk-exp").value),
+            daily_target_usd: Number(document.getElementById("cfg-risk-target").value),
+          },
+          news: {
+            block_before_minutes: Number(document.getElementById("cfg-news-before").value),
+            block_after_minutes: Number(document.getElementById("cfg-news-after").value),
+          },
+          weekly_close: {
+            block_entries_before_minutes: Number(document.getElementById("cfg-wc-block").value),
+            force_close_before_minutes: Number(document.getElementById("cfg-wc-force").value),
+          },
+          execution: {
+            commission_round_trip_per_lot: {
+              XAUUSD: Number(document.getElementById("cfg-comm-xau").value),
+              NAS100: Number(document.getElementById("cfg-comm-nas").value),
+            },
+            slippage_buffer_ticks: {
+              XAUUSD: Number(document.getElementById("cfg-slip-xau").value),
+              NAS100: Number(document.getElementById("cfg-slip-nas").value),
+            },
+            retest_tolerance_ticks: Number(document.getElementById("cfg-ret-tol").value),
+            max_quote_age_seconds: Number(document.getElementById("cfg-quote-age").value),
+          },
+        };
+        try {
+          await api("/api/config", { method: "POST", body: JSON.stringify(patch) });
+          toast("Configuración guardada y auditada correctamente", "ok");
+          state.configData = await api("/api/config");
+          render();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    }
+
+    if (state.screen === "audit") {
+      document.getElementById("au-filter")?.addEventListener("click", async () => {
+        state.auditParams.level = document.getElementById("au-level").value;
+        state.auditParams.q = document.getElementById("au-q").value;
+        await fetchAuditData();
+      });
+    }
+
+    if (state.screen === "exports") {
+      document.getElementById("ex-preset")?.addEventListener("change", (e) => {
+        state.exportPeriod.preset = e.target.value;
+        render();
+      });
+    }
+  }
+
+  async function loadScreenDataIfNeeded() {
+    if (state.screen === "charts") await fetchChartData();
+    else if (state.screen === "history") await fetchHistoryData();
+    else if (state.screen === "comparisons") await fetchComparisonsData();
+    else if (state.screen === "settings") {
+      state.configData = await api("/api/config");
+      const slot = document.getElementById("nl-screen-root");
+      if (slot) { slot.innerHTML = renderSettings(); bindScreenHandlers(); }
+    } else if (state.screen === "audit") await fetchAuditData();
+  }
+
+  async function fetchChartData() {
+    const p = state.chartParams;
+    const url = "/api/charts/data?symbol=" + encodeURIComponent(p.symbol) + "&timeframe=" + encodeURIComponent(p.timeframe) + "&modality=" + encodeURIComponent(p.modality) + (p.trade_id ? "&trade_id=" + encodeURIComponent(p.trade_id) : "");
+    try {
+      state.chartData = await api(url);
+      const slot = document.getElementById("nl-screen-root");
+      if (slot && state.screen === "charts") {
+        slot.innerHTML = renderCharts();
+        bindScreenHandlers();
+        if (window.renderFinancialChart) window.renderFinancialChart("nl-main-chart", state.chartData, state.chartOverlays);
+      }
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function fetchHistoryData() {
+    const h = state.historyParams;
+    const qs = new URLSearchParams({ preset: h.preset, from: h.from, to: h.to, symbol: h.symbol, modality: h.modality, direction: h.direction, result_filter: h.result_filter });
+    try {
+      state.historyData = await api("/api/history?" + qs.toString());
+      const slot = document.getElementById("nl-screen-root");
+      if (slot && state.screen === "history") {
+        slot.innerHTML = renderHistory();
+        bindScreenHandlers();
+        if (window.renderEquityCurve) window.renderEquityCurve("nl-equity-curve", state.historyData.curve);
+      }
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function fetchComparisonsData() {
+    try {
+      state.compData = await api("/api/comparisons?preset=" + encodeURIComponent(state.compPreset));
+      const slot = document.getElementById("nl-screen-root");
+      if (slot && state.screen === "comparisons") { slot.innerHTML = renderComparisons(); bindScreenHandlers(); }
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function fetchAuditData() {
+    const a = state.auditParams;
+    const qs = new URLSearchParams({ level: a.level, q: a.q });
+    try {
+      state.auditData = await api("/api/audit?" + qs.toString());
+      const slot = document.getElementById("nl-screen-root");
+      if (slot && state.screen === "audit") { slot.innerHTML = renderAudit(); bindScreenHandlers(); }
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  document.addEventListener("DOMContentLoaded", bootstrap);
+})();

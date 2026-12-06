@@ -1,0 +1,112 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap");
+
+/* NanoLabs Visual System — Theme 2 (Tema Claro por defecto con letras negras de alto contraste) */
+:root {
+  --nl-brand: #FF6600;
+  --nl-brand-hover: #E25700;
+  --nl-brand-subtle: #FFAD75;
+  --nl-brand-subtlest: #FFF4EA;
+  --nl-brand-gradient: linear-gradient(135deg, #FF8A2B, #E25700);
+  --nl-brand-glow: rgba(255, 102, 0, 0.24);
+  --nl-ring-primary: rgba(255, 102, 0, 0.18);
+
+  --bg-surface-layout: #F5F7FA;
+  --bg-surface-default: #FFFFFF;
+  --bg-surface-muted: #F1F5F9;
+
+  /* Letras negras y grises de alto contraste para tema claro */
+  --text-strong: #0A0D14;
+  --text-default: #111827;
+  --text-subtle: #475569;
+  --text-muted: #64748B;
+
+  --border-subtle: #E2E8F0;
+  --border-default: #CBD5E1;
+
+  --bg-success-subtlest: #ECFDF5;
+  --text-success: #047857;
+  --bg-danger-subtlest: #FEF2F2;
+  --text-danger: #B91C1C;
+  --bg-warning-subtlest: #FFFBEB;
+  --text-warning: #B45309;
+  --bg-info-subtlest: #EFF6FF;
+  --text-info: #1D4ED8;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 12px 36px rgba(15, 23, 42, 0.12);
+
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-display: 'Poppins', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+}
+
+/* Modo Oscuro Cohesivo Integral (activable desde cabecera) */
+html[data-theme="dark"],
+html.dark {
+  --bg-surface-layout: #0C0F17;
+  --bg-surface-default: #131722;
+  --bg-surface-muted: #181C28;
+
+  --text-strong: #F8FAFC;
+  --text-default: #E2E8F0;
+  --text-subtle: #CBD5E1;
+  --text-muted: #94A3B8;
+
+  --border-subtle: #242B3D;
+  --border-default: #2B3347;
+
+  --bg-success-subtlest: #062E20;
+  --text-success: #34D399;
+  --bg-danger-subtlest: #3B0F0F;
+  --text-danger: #F87171;
+  --bg-warning-subtlest: #3D2405;
+  --text-warning: #FBBF24;
+  --bg-info-subtlest: #0F2347;
+  --text-info: #60A5FA;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 20px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.65);
+}
+
+/* 7 Paletas Corporativas NanoLabs */
+html[data-palette="orange"] {
+  --nl-brand: #FF6600; --nl-brand-hover: #E25700; --nl-brand-subtle: #FFAD75;
+  --nl-brand-subtlest: #FFF4EA; --nl-brand-gradient: linear-gradient(135deg, #FF8A2B, #E25700);
+  --nl-brand-glow: rgba(255, 102, 0, 0.25); --nl-ring-primary: rgba(255, 102, 0, 0.18);
+}
+html[data-palette="blue"] {
+  --nl-brand: #2563EB; --nl-brand-hover: #1D4ED8; --nl-brand-subtle: #60A5FA;
+  --nl-brand-subtlest: #EFF6FF; --nl-brand-gradient: linear-gradient(135deg, #3B82F6, #1D4ED8);
+  --nl-brand-glow: rgba(37, 99, 235, 0.25); --nl-ring-primary: rgba(37, 99, 235, 0.18);
+}
+html[data-palette="emerald"] {
+  --nl-brand: #059669; --nl-brand-hover: #047857; --nl-brand-subtle: #34D399;
+  --nl-brand-subtlest: #ECFDF5; --nl-brand-gradient: linear-gradient(135deg, #10B981, #047857);
+  --nl-brand-glow: rgba(5, 150, 105, 0.25); --nl-ring-primary: rgba(5, 150, 105, 0.18);
+}
+html[data-palette="purple"] {
+  --nl-brand: #7C3AED; --nl-brand-hover: #6D28D9; --nl-brand-subtle: #A78BFA;
+  --nl-brand-subtlest: #F5F3FF; --nl-brand-gradient: linear-gradient(135deg, #8B5CF6, #6D28D9);
+  --nl-brand-glow: rgba(124, 58, 237, 0.25); --nl-ring-primary: rgba(124, 58, 237, 0.18);
+}
+html[data-palette="crimson"] {
+  --nl-brand: #DC2626; --nl-brand-hover: #B91C1C; --nl-brand-subtle: #F87171;
+  --nl-brand-subtlest: #FEF2F2; --nl-brand-gradient: linear-gradient(135deg, #EF4444, #B91C1C);
+  --nl-brand-glow: rgba(220, 38, 38, 0.25); --nl-ring-primary: rgba(220, 38, 38, 0.18);
+}
+html[data-palette="amber"] {
+  --nl-brand: #D97706; --nl-brand-hover: #B45309; --nl-brand-subtle: #FBBF24;
+  --nl-brand-subtlest: #FFFBEB; --nl-brand-gradient: linear-gradient(135deg, #F59E0B, #B45309);
+  --nl-brand-glow: rgba(217, 119, 6, 0.25); --nl-ring-primary: rgba(217, 119, 6, 0.18);
+}
+html[data-palette="slate"] {
+  --nl-brand: #475569; --nl-brand-hover: #334155; --nl-brand-subtle: #94A3B8;
+  --nl-brand-subtlest: #F8FAFC; --nl-brand-gradient: linear-gradient(135deg, #64748B, #334155);
+  --nl-brand-glow: rgba(71, 85, 105, 0.25); --nl-ring-primary: rgba(71, 85, 105, 0.18);
+}

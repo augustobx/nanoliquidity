@@ -1,0 +1,30 @@
+# Entornos virtuales y compilados Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.pytest_tmp/
+
+# Base de datos local, locks y logs operativos
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.lock
+*.log
+logs/
+data/*.sqlite3*
+data/*.json
+
+# Credenciales y configuracion local sensible
+local_auth.json
+.env
+*.pem
+*.key
+
+# Paquetes generados y reportes temporales
+*.zip
+.coverage
+htmlcov/

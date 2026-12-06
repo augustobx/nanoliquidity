@@ -1,0 +1,489 @@
+"""Capa de persistencia SQLite con modo WAL, migraciones versionadas y transacciones atómicas."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from .models import ModalityId
+
+
+MIGRATIONS: list[tuple[int, str]] = [
+    (
+        1,
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS config_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            version TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            before_json TEXT NOT NULL,
+            after_json TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            session_name TEXT NOT NULL,
+            operational_date TEXT NOT NULL,
+            start_utc INTEGER NOT NULL,
+            end_utc INTEGER NOT NULL,
+            high REAL,
+            low REAL,
+            status TEXT NOT NULL,
+            bar_count INTEGER NOT NULL DEFAULT 0,
+            expected_bars INTEGER NOT NULL DEFAULT 0,
+            integrity_ok INTEGER NOT NULL DEFAULT 0,
+            updated_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS opening_ranges (
+            or_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            operational_date TEXT NOT NULL,
+            start_utc INTEGER NOT NULL,
+            end_utc INTEGER NOT NULL,
+            or_high REAL,
+            or_low REAL,
+            amplitude REAL,
+            status TEXT NOT NULL,
+            integrity_ok INTEGER NOT NULL DEFAULT 0,
+            bar_count INTEGER NOT NULL DEFAULT 0,
+            missing_bars INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            updated_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS liquidity_levels (
+            level_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            level_type TEXT NOT NULL,
+            direction_side TEXT NOT NULL,
+            price REAL NOT NULL,
+            formed_at_utc INTEGER NOT NULL,
+            available_from_utc INTEGER NOT NULL,
+            origin_session TEXT NOT NULL,
+            operational_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reached_at_utc INTEGER,
+            swept_at_utc INTEGER,
+            invalidated_at_utc INTEGER,
+            merged_labels_json TEXT NOT NULL,
+            associated_setups_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_levels_sym_status ON liquidity_levels(symbol, status);
+
+        CREATE TABLE IF NOT EXISTS pivots (
+            pivot_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            price REAL NOT NULL,
+            bar_open_time INTEGER NOT NULL,
+            bar_close_time INTEGER NOT NULL,
+            confirmed_at_utc INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pivots_sym_tf ON pivots(symbol, timeframe, confirmed_at_utc);
+
+        CREATE TABLE IF NOT EXISTS structure_context (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            bias TEXT NOT NULL,
+            sh_json TEXT NOT NULL,
+            sl_json TEXT NOT NULL,
+            reason TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS setups (
+            setup_id TEXT PRIMARY KEY,
+            modality TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            engine_type TEXT NOT NULL,
+            direction TEXT,
+            state TEXT NOT NULL,
+            source_level_id TEXT,
+            source_level_price REAL,
+            source_level_type TEXT,
+            sweep_bar_time INTEGER,
+            sweep_extreme REAL,
+            reclaim_bar_time INTEGER,
+            mss_level REAL,
+            mss_bar_time INTEGER,
+            retest_bar_time INTEGER,
+            trigger_bar_time INTEGER,
+            entry_est REAL,
+            sl_price REAL,
+            tp_price REAL,
+            expected_rr REAL,
+            h1_bias TEXT,
+            reason TEXT NOT NULL DEFAULT '',
+            stage_deadline_utc INTEGER,
+            shared_key TEXT NOT NULL DEFAULT '',
+            context_json TEXT NOT NULL DEFAULT '{}',
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_setups_mod_state ON setups(modality, state);
+
+        CREATE TABLE IF NOT EXISTS setup_transitions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            modality TEXT NOT NULL,
+            setup_id TEXT NOT NULL,
+            from_state TEXT NOT NULL,
+            to_state TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            candles_json TEXT NOT NULL DEFAULT '[]',
+            prices_json TEXT NOT NULL DEFAULT '{}',
+            decision_data_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_transitions_setup ON setup_transitions(setup_id, id);
+
+        CREATE TABLE IF NOT EXISTS signals (
+            signal_id TEXT PRIMARY KEY,
+            ts_utc TEXT NOT NULL,
+            setup_id TEXT NOT NULL,
+            modality TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            accepted INTEGER NOT NULL,
+            decision_reason TEXT NOT NULL,
+            rejected_only_by_h1 INTEGER NOT NULL DEFAULT 0,
+            shared_key TEXT NOT NULL DEFAULT '',
+            entry_est REAL,
+            sl_price REAL,
+            tp_price REAL,
+            expected_rr REAL,
+            risk_usd REAL,
+            session_name TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_signals_mod_ts ON signals(modality, ts_utc);
+
+        CREATE TABLE IF NOT EXISTS execution_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            ts_utc TEXT NOT NULL,
+            setup_id TEXT NOT NULL,
+            modality TEXT NOT NULL,
+            magic INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            volume REAL NOT NULL,
+            requested_price REAL NOT NULL,
+            sl_price REAL NOT NULL,
+            tp_price REAL NOT NULL,
+            expected_rr REAL NOT NULL,
+            reserved_risk_usd REAL NOT NULL,
+            state TEXT NOT NULL,
+            retcode INTEGER,
+            order_ticket INTEGER,
+            deal_ticket INTEGER,
+            position_id INTEGER,
+            executed_price REAL,
+            executed_volume REAL,
+            error_message TEXT NOT NULL DEFAULT '',
+            request_json TEXT NOT NULL DEFAULT '{}',
+            response_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS orders (
+            order_ticket INTEGER PRIMARY KEY,
+            attempt_id TEXT NOT NULL,
+            modality TEXT NOT NULL,
+            magic INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            volume REAL NOT NULL,
+            requested_price REAL NOT NULL,
+            sl_price REAL NOT NULL,
+            tp_price REAL NOT NULL,
+            state TEXT NOT NULL,
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL,
+            raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS deals (
+            deal_ticket INTEGER PRIMARY KEY,
+            order_ticket INTEGER NOT NULL,
+            position_id INTEGER NOT NULL,
+            modality TEXT NOT NULL,
+            magic INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            entry_type INTEGER NOT NULL,
+            deal_type INTEGER NOT NULL,
+            volume REAL NOT NULL,
+            price REAL NOT NULL,
+            profit REAL NOT NULL,
+            commission REAL NOT NULL,
+            swap REAL NOT NULL,
+            fee REAL NOT NULL,
+            net_pnl REAL NOT NULL,
+            deal_time_utc INTEGER NOT NULL,
+            comment TEXT NOT NULL DEFAULT '',
+            reason_code INTEGER NOT NULL DEFAULT 0,
+            raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_deals_pos_time ON deals(position_id, deal_time_utc);
+
+        CREATE TABLE IF NOT EXISTS positions (
+            position_id INTEGER PRIMARY KEY,
+            ticket INTEGER NOT NULL,
+            modality TEXT NOT NULL,
+            magic INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            volume REAL NOT NULL,
+            open_time_utc INTEGER NOT NULL,
+            close_time_utc INTEGER,
+            requested_entry REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            exit_price REAL,
+            sl_initial REAL NOT NULL,
+            tp_initial REAL NOT NULL,
+            sl_current REAL NOT NULL,
+            tp_current REAL NOT NULL,
+            expected_rr REAL NOT NULL,
+            fill_rr REAL NOT NULL,
+            risk_usd REAL NOT NULL,
+            commission_total REAL NOT NULL DEFAULT 0.0,
+            swap_total REAL NOT NULL DEFAULT 0.0,
+            fee_total REAL NOT NULL DEFAULT 0.0,
+            gross_pnl REAL NOT NULL DEFAULT 0.0,
+            net_pnl REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL,
+            close_reason TEXT NOT NULL DEFAULT '',
+            duration_seconds INTEGER NOT NULL DEFAULT 0,
+            mfe_usd REAL NOT NULL DEFAULT 0.0,
+            mae_usd REAL NOT NULL DEFAULT 0.0,
+            mfe_r REAL NOT NULL DEFAULT 0.0,
+            mae_r REAL NOT NULL DEFAULT 0.0,
+            excursion_samples INTEGER NOT NULL DEFAULT 0,
+            excursion_quality TEXT NOT NULL DEFAULT 'SIN_MUESTRAS',
+            session_name TEXT NOT NULL DEFAULT '',
+            entry_reason TEXT NOT NULL DEFAULT '',
+            setup_id TEXT NOT NULL DEFAULT '',
+            context_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            updated_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_positions_status_close ON positions(status, close_time_utc);
+
+        CREATE TABLE IF NOT EXISTS risk_reservations (
+            reservation_id TEXT PRIMARY KEY,
+            modality TEXT NOT NULL,
+            setup_id TEXT NOT NULL,
+            position_id INTEGER,
+            symbol TEXT NOT NULL,
+            amount_usd REAL NOT NULL,
+            status TEXT NOT NULL,
+            created_utc TEXT NOT NULL,
+            released_utc TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS news_events (
+            event_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            impact TEXT NOT NULL,
+            event_utc INTEGER NOT NULL,
+            block_start_utc INTEGER NOT NULL,
+            block_end_utc INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            forecast TEXT NOT NULL DEFAULT '',
+            previous TEXT NOT NULL DEFAULT '',
+            fetched_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_news_utc ON news_events(event_utc);
+
+        CREATE TABLE IF NOT EXISTS news_health (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            source TEXT NOT NULL,
+            status TEXT NOT NULL,
+            last_attempt_utc TEXT NOT NULL,
+            last_success_utc TEXT,
+            coverage_start_utc INTEGER,
+            coverage_end_utc INTEGER,
+            event_count INTEGER NOT NULL DEFAULT 0,
+            detail TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS engine_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            status TEXT NOT NULL,
+            operational_mode TEXT NOT NULL,
+            account_key TEXT NOT NULL DEFAULT '',
+            account_mode TEXT NOT NULL DEFAULT '',
+            margin_mode INTEGER NOT NULL DEFAULT 0,
+            equity REAL NOT NULL DEFAULT 0.0,
+            balance REAL NOT NULL DEFAULT 0.0,
+            free_margin REAL NOT NULL DEFAULT 0.0,
+            pause_new_entries INTEGER NOT NULL DEFAULT 0,
+            lock_reason TEXT NOT NULL DEFAULT '',
+            priority_next_gold TEXT NOT NULL DEFAULT 'GOLD_LIQUIDITY_TREND',
+            feed_health_json TEXT NOT NULL DEFAULT '{}',
+            modality_states_json TEXT NOT NULL DEFAULT '{}',
+            heartbeat_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            level TEXT NOT NULL,
+            category TEXT NOT NULL,
+            modality TEXT NOT NULL DEFAULT '',
+            symbol TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL,
+            detail_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_ts_cat ON audit_events(ts_utc, category);
+
+        CREATE TABLE IF NOT EXISTS auth_users (
+            username TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            session_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            csrf_token TEXT NOT NULL,
+            created_utc TEXT NOT NULL,
+            expires_utc TEXT NOT NULL
+        );
+        """,
+    )
+]
+
+
+class Database:
+    """Administrador SQLite WAL seguro para acceso concurrente entre motor y dashboard."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.path = Path(db_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._dedupe_cache: dict[tuple[str, str, str, str], str] = {}
+        self.migrate()
+
+    def connect(self, read_only: bool = False) -> sqlite3.Connection:
+        if read_only:
+            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
+        else:
+            conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @contextmanager
+    def transaction(self, immediate: bool = True) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self.connect(read_only=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        conn = self.connect(read_only=False)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        conn = self.connect(read_only=False)
+        try:
+            row = conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def migrate(self) -> None:
+        from .config import utc_iso_now
+
+        with self._lock:
+            conn = self.connect(read_only=False)
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_utc TEXT NOT NULL)"
+                )
+                applied = {
+                    int(r["version"]) for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                }
+                for version, sql in MIGRATIONS:
+                    if version in applied:
+                        continue
+                    conn.executescript(sql)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, applied_utc) VALUES(?, ?)",
+                        (version, utc_iso_now()),
+                    )
+
+                row = conn.execute("SELECT id FROM engine_state WHERE id=1").fetchone()
+                if row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO engine_state(
+                            id, status, operational_mode, priority_next_gold, heartbeat_utc
+                        ) VALUES(1, 'DETENIDO', 'MONITOR_ONLY', ?, ?)
+                        """,
+                        (ModalityId.GOLD_LIQUIDITY_TREND.value, utc_iso_now()),
+                    )
+            finally:
+                conn.close()
+
+    def log_audit(
+        self,
+        level: str,
+        category: str,
+        message: str,
+        modality: str = "",
+        symbol: str = "",
+        detail: dict[str, Any] | None = None,
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """Registra evento de auditoría evitando saturar con mensajes idénticos repetidos."""
+        from .config import utc_iso_now
+
+        if dedupe_key is not None:
+            sig = (level, category, modality, symbol)
+            if self._dedupe_cache.get(sig) == dedupe_key:
+                return False
+            self._dedupe_cache[sig] = dedupe_key
+
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_events(ts_utc, level, category, modality, symbol, message, detail_json)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (utc_iso_now(), level, category, modality, symbol, message, json.dumps(detail or {}, ensure_ascii=False, default=str)),
+            )
+        return True
