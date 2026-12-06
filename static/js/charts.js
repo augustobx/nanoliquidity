@@ -1,12 +1,15 @@
-/* Módulo de gráficos interactivos financieros usando Lightweight Charts */
+/* Módulo de gráficos interactivos financieros usando Lightweight Charts v4.2.1 */
 (function () {
   "use strict";
 
   let mainChart = null;
+  let mainResizeObs = null;
   let candleSeries = null;
   let priceLines = [];
   let curveChart = null;
+  let curveResizeObs = null;
   let ddChart = null;
+  let ddResizeObs = null;
 
   function argTimeFormatter(tsSec) {
     try {
@@ -34,10 +37,114 @@
     };
   }
 
+  function safeWidth(el) {
+    if (!el) return 800;
+    const w = el.clientWidth || (el.parentElement ? el.parentElement.clientWidth : 0) || 800;
+    return Math.max(w, 320);
+  }
+
+  function dedupeSortBars(rawBars) {
+    const sorted = (rawBars || []).slice().sort((a, b) => Number(a.time) - Number(b.time));
+    const out = [];
+    let lastT = -1;
+    for (let i = 0; i < sorted.length; i++) {
+      const t = Number(sorted[i].time);
+      if (!isFinite(t) || t <= lastT) continue;
+      lastT = t;
+      out.push({
+        time: t,
+        open: Number(sorted[i].open),
+        high: Number(sorted[i].high),
+        low: Number(sorted[i].low),
+        close: Number(sorted[i].close),
+      });
+    }
+    return out;
+  }
+
+  function nearestBarTime(bars, targetSec) {
+    if (!bars || !bars.length) return Number(targetSec || 0);
+    let best = bars[0].time;
+    let bestDiff = Math.abs(best - targetSec);
+    for (let i = 1; i < bars.length; i++) {
+      const diff = Math.abs(bars[i].time - targetSec);
+      if (diff < bestDiff) {
+        best = bars[i].time;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  function nextBarTime(bars, tSec) {
+    if (!bars || !bars.length) return tSec + 300;
+    for (let i = 0; i < bars.length; i++) {
+      if (bars[i].time > tSec) return bars[i].time;
+    }
+    const step = bars.length >= 2 ? Math.max(60, bars[bars.length - 1].time - bars[bars.length - 2].time) : 300;
+    return tSec + step * 2;
+  }
+
+  /* Primitiva nativa Lightweight Charts v4.2.1 para dibujar cuadros de Riesgo y Beneficio */
+  class TradeBoxesPrimitive {
+    constructor(chart, series, boxes) {
+      this._chart = chart;
+      this._series = series;
+      this._boxes = boxes || [];
+    }
+    paneViews() {
+      const self = this;
+      return [
+        {
+          zOrder: () => "bottom",
+          renderer: () => ({
+            draw: (target) => {
+              target.useMediaCoordinateSpace((scope) => {
+                const ctx = scope.context;
+                const ts = self._chart.timeScale();
+                for (let i = 0; i < self._boxes.length; i++) {
+                  const bx = self._boxes[i];
+                  let x1 = ts.timeToCoordinate(bx.tStart);
+                  let x2 = ts.timeToCoordinate(bx.tEnd);
+                  const y1 = self._series.priceToCoordinate(bx.p1);
+                  const y2 = self._series.priceToCoordinate(bx.p2);
+                  if (x1 === null && x2 !== null) x1 = Math.max(0, x2 - 48);
+                  if (x2 === null && x1 !== null) x2 = Math.min(scope.mediaSize.width, x1 + 48);
+                  if (x1 === null || x2 === null || y1 === null || y2 === null) continue;
+                  const rx = Math.min(x1, x2);
+                  const rw = Math.max(Math.abs(x2 - x1), 18);
+                  const ry = Math.min(y1, y2);
+                  const rh = Math.max(Math.abs(y2 - y1), 2);
+                  ctx.save();
+                  ctx.fillStyle = bx.fill;
+                  ctx.fillRect(rx, ry, rw, rh);
+                  ctx.strokeStyle = bx.stroke;
+                  ctx.lineWidth = 1.25;
+                  ctx.setLineDash([4, 3]);
+                  ctx.strokeRect(rx, ry, rw, rh);
+                  if (bx.label && rh >= 14) {
+                    ctx.fillStyle = bx.stroke;
+                    ctx.font = "600 11px Inter, sans-serif";
+                    ctx.fillText(bx.label, rx + 5, ry + 13);
+                  }
+                  ctx.restore();
+                }
+              });
+            },
+          }),
+        },
+      ];
+    }
+  }
+
   window.renderFinancialChart = function renderFinancialChart(containerId, payload, overlays) {
     const el = document.getElementById(containerId);
-    if (!el || !window.LightweightCharts) return;
+    if (!el) return;
 
+    if (mainResizeObs) {
+      mainResizeObs.disconnect();
+      mainResizeObs = null;
+    }
     if (mainChart) {
       mainChart.remove();
       mainChart = null;
@@ -45,10 +152,32 @@
       priceLines = [];
     }
 
+    if (!window.LightweightCharts) {
+      el.innerHTML =
+        '<div style="padding:28px;text-align:center;color:#B91C1C;font-size:13.5px;">' +
+        "Error cargando librería Lightweight Charts. Verifique /static/vendor/lightweight-charts.js." +
+        "</div>";
+      return;
+    }
+
+    const bars = dedupeSortBars(payload && payload.bars);
+    if (!bars.length) {
+      const msg = (payload && (payload.market_status_message || payload.mt5_error)) || "Sin velas disponibles para mostrar en este período.";
+      el.innerHTML =
+        '<div style="height:100%;min-height:260px;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;color:#475569;font-size:14px;">' +
+        msg.replace(/</g, "&lt;") +
+        "</div>";
+      return;
+    }
+
+    el.innerHTML = "";
+    const ov = overlays || {};
     const tc = themeColors();
+    const chartH = el.clientHeight > 220 ? el.clientHeight : 520;
+
     mainChart = window.LightweightCharts.createChart(el, {
-      width: el.clientWidth,
-      height: 520,
+      width: safeWidth(el),
+      height: chartH,
       layout: { background: { color: tc.bg }, textColor: tc.text },
       grid: { vertLines: { color: tc.grid }, horzLines: { color: tc.grid } },
       crosshair: { mode: window.LightweightCharts.CrosshairMode.Normal },
@@ -68,26 +197,24 @@
       wickUpColor: "#059669",
       wickDownColor: "#DC2626",
     });
-
-    const bars = (payload.bars || []).slice().sort((a, b) => a.time - b.time);
     candleSeries.setData(bars);
 
     const addLine = (price, title, color, style) => {
-      if (price === null || price === undefined || !isFinite(price)) return;
+      if (price === null || price === undefined || !isFinite(Number(price))) return;
       const ln = candleSeries.createPriceLine({
         price: Number(price),
         color: color,
         lineWidth: 1,
-        lineStyle: style || 2,
+        lineStyle: style != null ? style : 2,
         axisLabelVisible: true,
         title: title,
       });
       priceLines.push(ln);
     };
 
-    // Superponer PDH / PDL y sesiones
-    if (overlays.levels) {
-      (payload.levels || []).forEach((lvl) => {
+    // 1) Niveles PDH / PDL y sesiones
+    if (ov.levels) {
+      (payload.levels || []).slice(0, 16).forEach((lvl) => {
         const lbl = (() => {
           try {
             return JSON.parse(lvl.merged_labels_json || "[]").join("/") || lvl.level_type;
@@ -102,30 +229,33 @@
       });
     }
 
-    if (overlays.sessions) {
-      (payload.sessions || []).forEach((s) => {
-        if (s.status === "FORMING") {
-          addLine(s.high, s.session_name + " H (Prov.)", "#9333EA", 1);
-          addLine(s.low, s.session_name + " L (Prov.)", "#9333EA", 1);
-        }
+    // 2) Rangos de sesiones Asia / Londres / Nueva York
+    if (ov.sessions) {
+      (payload.sessions || []).slice(0, 6).forEach((s) => {
+        if (s.high != null) addLine(s.high, s.session_name + " H" + (s.status === "FORMING" ? " (Prov.)" : ""), "#9333EA", s.status === "FORMING" ? 1 : 3);
+        if (s.low != null) addLine(s.low, s.session_name + " L" + (s.status === "FORMING" ? " (Prov.)" : ""), "#9333EA", s.status === "FORMING" ? 1 : 3);
       });
     }
 
-    if (overlays.orb && payload.symbol === "NAS100") {
-      (payload.opening_ranges || []).slice(0, 1).forEach((or) => {
+    // 3) Opening Range NAS100
+    if (ov.orb && payload.symbol === "NAS100") {
+      (payload.opening_ranges || []).slice(0, 2).forEach((or) => {
         if (or.or_high != null) addLine(or.or_high, "OR High (" + or.operational_date + ")", "#059669", 0);
         if (or.or_low != null) addLine(or.or_low, "OR Low (" + or.operational_date + ")", "#DC2626", 0);
       });
     }
 
     const markers = [];
-    if (overlays.pivots && bars.length) {
-      const minBarT = bars[0].time;
-      const maxBarT = bars[bars.length - 1].time;
+    const minBarT = bars[0].time;
+    const maxBarT = bars[bars.length - 1].time;
+
+    // 4) Pivotes 2+2
+    if (ov.pivots) {
       (payload.pivots || []).forEach((p) => {
-        if (p.bar_open_time < minBarT || p.bar_open_time > maxBarT) return;
+        const bt = nearestBarTime(bars, Number(p.bar_open_time));
+        if (Number(p.bar_open_time) < minBarT || Number(p.bar_open_time) > maxBarT) return;
         markers.push({
-          time: p.bar_open_time,
+          time: bt,
           position: p.kind === "HIGH" ? "aboveBar" : "belowBar",
           color: p.kind === "HIGH" ? "#B45309" : "#1D4ED8",
           shape: p.kind === "HIGH" ? "arrowDown" : "arrowUp",
@@ -134,13 +264,17 @@
       });
     }
 
-    if (overlays.setups && bars.length) {
-      const minBarT = bars[0].time;
-      const maxBarT = bars[bars.length - 1].time;
-      (payload.setups || []).forEach((s) => {
+    // 5) Setups estratégicos (Barrido, Recuperación, MSS / Ruptura ORB, Retesteo, Gatillo)
+    if (ov.setups) {
+      const setupList = payload.selected_setup ? [payload.selected_setup] : (payload.setups || []);
+      setupList.forEach((s) => {
+        if (!s) return;
+        if (s.mss_level != null) {
+          addLine(s.mss_level, s.engine_type === "MOTOR_B_ORB" ? "Nivel ORB" : "Nivel MSS", "#7C3AED", 1);
+        }
         if (s.sweep_bar_time && s.sweep_bar_time >= minBarT && s.sweep_bar_time <= maxBarT) {
           markers.push({
-            time: s.sweep_bar_time,
+            time: nearestBarTime(bars, s.sweep_bar_time),
             position: s.direction === "BUY" ? "belowBar" : "aboveBar",
             color: "#FF6600",
             shape: "circle",
@@ -149,7 +283,7 @@
         }
         if (s.reclaim_bar_time && s.reclaim_bar_time >= minBarT && s.reclaim_bar_time <= maxBarT) {
           markers.push({
-            time: s.reclaim_bar_time,
+            time: nearestBarTime(bars, s.reclaim_bar_time),
             position: s.direction === "BUY" ? "belowBar" : "aboveBar",
             color: "#0284C7",
             shape: "square",
@@ -158,40 +292,86 @@
         }
         if (s.mss_bar_time && s.mss_bar_time >= minBarT && s.mss_bar_time <= maxBarT) {
           markers.push({
-            time: s.mss_bar_time,
+            time: nearestBarTime(bars, s.mss_bar_time),
             position: s.direction === "BUY" ? "aboveBar" : "belowBar",
             color: "#7C3AED",
             shape: s.direction === "BUY" ? "arrowUp" : "arrowDown",
-            text: s.engine_type === "MOTOR_B_ORB" ? "Break" : "MSS",
+            text: s.engine_type === "MOTOR_B_ORB" ? "Break ORB" : "MSS",
+          });
+        }
+        const rtTs = s.retest_bar_time || s.derived_retest_ts;
+        if (rtTs && rtTs >= minBarT && rtTs <= maxBarT) {
+          markers.push({
+            time: nearestBarTime(bars, rtTs),
+            position: s.direction === "BUY" ? "belowBar" : "aboveBar",
+            color: "#0D9488",
+            shape: "circle",
+            text: "Retest",
+          });
+        }
+        if (s.trigger_bar_time && s.trigger_bar_time >= minBarT && s.trigger_bar_time <= maxBarT) {
+          markers.push({
+            time: nearestBarTime(bars, s.trigger_bar_time),
+            position: s.direction === "BUY" ? "belowBar" : "aboveBar",
+            color: "#4F46E5",
+            shape: "arrowUp",
+            text: "Gatillo",
           });
         }
       });
     }
 
+    // 6) Operación seleccionada: líneas Entrada/SL/TP + rectángulos riesgo/beneficio + marcadores entrada/salida
     const trade = payload.selected_trade;
     if (trade) {
       addLine(trade.entry_price, "ENTRADA " + trade.direction, "#1D4ED8", 0);
-      addLine(trade.sl_initial, "SL (" + trade.risk_usd.toFixed(2) + " USD)", "#DC2626", 0);
-      addLine(trade.tp_initial, "TP (" + Number(trade.fill_rr).toFixed(2) + "R)", "#059669", 0);
+      addLine(trade.sl_initial, "SL (-$" + Number(trade.risk_usd || 0).toFixed(2) + ")", "#DC2626", 0);
+      addLine(trade.tp_initial, "TP (" + Number(trade.planned_rr || trade.fill_rr || 0).toFixed(2) + "R)", "#059669", 0);
 
-      // Bandas visuales diferenciadas de riesgo y beneficio (PriceLines + marcadores entrada/cierre)
-      if (bars.length) {
+      const tIn = nearestBarTime(bars, Number(trade.open_time_utc));
+      const tOutRaw = trade.close_time_utc ? nearestBarTime(bars, Number(trade.close_time_utc)) : maxBarT;
+      const tEndBox = tOutRaw > tIn ? tOutRaw : nextBarTime(bars, tIn);
+
+      if (typeof candleSeries.attachPrimitive === "function") {
+        candleSeries.attachPrimitive(
+          new TradeBoxesPrimitive(mainChart, candleSeries, [
+            {
+              tStart: tIn,
+              tEnd: tEndBox,
+              p1: Number(trade.entry_price),
+              p2: Number(trade.sl_initial),
+              fill: "rgba(220, 38, 38, 0.14)",
+              stroke: "#DC2626",
+              label: "Riesgo (-$" + Number(trade.risk_usd || 0).toFixed(2) + ")",
+            },
+            {
+              tStart: tIn,
+              tEnd: tEndBox,
+              p1: Number(trade.entry_price),
+              p2: Number(trade.tp_initial),
+              fill: "rgba(5, 150, 105, 0.11)",
+              stroke: "#059669",
+              label: "Beneficio (" + Number(trade.planned_rr || trade.fill_rr || 0).toFixed(2) + "R)",
+            },
+          ])
+        );
+      }
+
+      markers.push({
+        time: tIn,
+        position: trade.direction === "BUY" ? "belowBar" : "aboveBar",
+        color: "#1D4ED8",
+        shape: trade.direction === "BUY" ? "arrowUp" : "arrowDown",
+        text: "IN @" + trade.entry_price,
+      });
+      if (trade.close_time_utc) {
         markers.push({
-          time: nearestBarTime(bars, trade.open_time_utc),
-          position: trade.direction === "BUY" ? "belowBar" : "aboveBar",
-          color: "#1D4ED8",
-          shape: trade.direction === "BUY" ? "arrowUp" : "arrowDown",
-          text: "IN @" + trade.entry_price,
+          time: tOutRaw,
+          position: trade.direction === "BUY" ? "aboveBar" : "belowBar",
+          color: Number(trade.net_pnl) >= 0 ? "#059669" : "#DC2626",
+          shape: "circle",
+          text: "OUT " + (Number(trade.net_pnl) >= 0 ? "+" : "") + Number(trade.net_pnl).toFixed(2),
         });
-        if (trade.close_time_utc) {
-          markers.push({
-            time: nearestBarTime(bars, trade.close_time_utc),
-            position: trade.direction === "BUY" ? "aboveBar" : "belowBar",
-            color: trade.net_pnl >= 0 ? "#059669" : "#DC2626",
-            shape: "circle",
-            text: "OUT " + (trade.net_pnl >= 0 ? "+" : "") + Number(trade.net_pnl).toFixed(2),
-          });
-        }
       }
     }
 
@@ -201,34 +381,25 @@
     }
 
     mainChart.timeScale().fitContent();
-    window.addEventListener("resize", function () {
-      if (mainChart && el) mainChart.applyOptions({ width: el.clientWidth });
-    });
-  };
 
-  function nearestBarTime(bars, targetSec) {
-    let best = bars[0].time;
-    let bestDiff = Math.abs(best - targetSec);
-    for (let i = 1; i < bars.length; i++) {
-      const diff = Math.abs(bars[i].time - targetSec);
-      if (diff < bestDiff) {
-        best = bars[i].time;
-        bestDiff = diff;
-      }
+    if (window.ResizeObserver) {
+      mainResizeObs = new ResizeObserver(() => {
+        if (mainChart && el) {
+          mainChart.applyOptions({ width: safeWidth(el) });
+        }
+      });
+      mainResizeObs.observe(el);
     }
-    return best;
-  }
+  };
 
   window.renderEquityCurve = function renderEquityCurve(containerId, curvePoints) {
     const el = document.getElementById(containerId);
     if (!el || !window.LightweightCharts) return;
-    if (curveChart) {
-      curveChart.remove();
-      curveChart = null;
-    }
+    if (curveResizeObs) { curveResizeObs.disconnect(); curveResizeObs = null; }
+    if (curveChart) { curveChart.remove(); curveChart = null; }
     const tc = themeColors();
     curveChart = window.LightweightCharts.createChart(el, {
-      width: el.clientWidth,
+      width: safeWidth(el),
       height: 260,
       layout: { background: { color: tc.bg }, textColor: tc.text },
       grid: { vertLines: { color: tc.grid }, horzLines: { color: tc.grid } },
@@ -242,28 +413,29 @@
       bottomColor: "rgba(255, 102, 0, 0.02)",
       lineWidth: 2,
     });
-    const data = (curvePoints || []).map((pt, idx) => ({
-      time: pt.time_utc + idx * 0.001 > pt.time_utc ? pt.time_utc + idx : pt.time_utc,
-      value: pt.cumulative_usd,
+    const data = (curvePoints || []).map((pt) => ({
+      time: Number(pt.time_utc),
+      value: Number(pt.cumulative_usd),
     }));
-    // Asegurar timestamps estrictamente crecientes para Lightweight Charts
     for (let i = 1; i < data.length; i++) {
       if (data[i].time <= data[i - 1].time) data[i].time = data[i - 1].time + 1;
     }
-    area.setData(data);
+    if (data.length) area.setData(data);
     curveChart.timeScale().fitContent();
+    if (window.ResizeObserver) {
+      curveResizeObs = new ResizeObserver(() => { if (curveChart && el) curveChart.applyOptions({ width: safeWidth(el) }); });
+      curveResizeObs.observe(el);
+    }
   };
 
   window.renderDrawdownCurve = function renderDrawdownCurve(containerId, ddPoints) {
     const el = document.getElementById(containerId);
     if (!el || !window.LightweightCharts) return;
-    if (ddChart) {
-      ddChart.remove();
-      ddChart = null;
-    }
+    if (ddResizeObs) { ddResizeObs.disconnect(); ddResizeObs = null; }
+    if (ddChart) { ddChart.remove(); ddChart = null; }
     const tc = themeColors();
     ddChart = window.LightweightCharts.createChart(el, {
-      width: el.clientWidth,
+      width: safeWidth(el),
       height: 260,
       layout: { background: { color: tc.bg }, textColor: tc.text },
       grid: { vertLines: { color: tc.grid }, horzLines: { color: tc.grid } },
@@ -278,13 +450,17 @@
       lineWidth: 2,
     });
     const data = (ddPoints || []).map((pt) => ({
-      time: pt.time_utc,
+      time: Number(pt.time_utc),
       value: -Math.abs(Number(pt.drawdown_usd || 0)),
     }));
     for (let i = 1; i < data.length; i++) {
       if (data[i].time <= data[i - 1].time) data[i].time = data[i - 1].time + 1;
     }
-    area.setData(data);
+    if (data.length) area.setData(data);
     ddChart.timeScale().fitContent();
+    if (window.ResizeObserver) {
+      ddResizeObs = new ResizeObserver(() => { if (ddChart && el) ddChart.applyOptions({ width: safeWidth(el) }); });
+      ddResizeObs.observe(el);
+    }
   };
 })();

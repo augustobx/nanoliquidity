@@ -95,9 +95,14 @@ def test_history_yesterday_custom_overnight_metrics_and_exports(temp_env):
     assert r_good_cfg.status_code == 200
     assert len(client.get("/api/config").json()["history"]) == 1
 
-    # Gráficos
+    # Gráficos (incluyendo respuesta de estado de mercado cerrado/abierto)
     ch = client.get("/api/charts/data?symbol=XAUUSD&timeframe=M5").json()
     assert len(ch["bars"]) == 1
+    assert "market_closed" in ch and "market_status_message" in ch
+    # Verificar que index.html referencia la librería real existente en /static/vendor/lightweight-charts.js
+    idx_html = client.get("/").text
+    assert "/static/vendor/lightweight-charts.js" in idx_html
+    assert client.get("/static/vendor/lightweight-charts.js").status_code == 200
 
     # WebSocket /ws/live con sesión autenticada
     with client.websocket_connect("/ws/live") as ws:
@@ -171,6 +176,23 @@ def test_history_yesterday_custom_overnight_metrics_and_exports(temp_env):
     pid = det["trades"][0]["position_id"]
     tr_ch = client.get(f"/api/backtest/runs/{rid}/chart/{pid}?timeframe=M5").json()
     assert tr_ch["selected_trade"]["position_id"] == pid and len(tr_ch["bars"]) > 0
+    assert "annotation_audit" in tr_ch and "selected_setup" in tr_ch
+
+    # Exportación de imágenes PNG M15 y M1 + ZIP de auditoría visual sin re-ejecutar backtest
+    r_png15 = client.get(f"/api/backtest/runs/{rid}/trade-image/{pid}?tf=M15")
+    r_png1 = client.get(f"/api/backtest/runs/{rid}/trade-image/{pid}?tf=M1")
+    assert r_png15.status_code == 200 and r_png15.content[:8] == b"\x89PNG\r\n\x1a\n" and len(r_png15.content) > 15000
+    assert r_png1.status_code == 200 and r_png1.content[:8] == b"\x89PNG\r\n\x1a\n" and len(r_png1.content) > 15000
+
+    r_vzip = client.get(f"/api/backtest/runs/{rid}/export/visual-audit.zip")
+    assert r_vzip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_vzip.content)) as vz:
+        vnames = set(vz.namelist())
+        mod_name = det["trades"][0]["modality"]
+        assert f"{mod_name}/op_{pid}/op_{pid}_M15.png" in vnames
+        assert f"{mod_name}/op_{pid}/op_{pid}_M1.png" in vnames
+        assert {"operaciones.csv", "senales_y_decisiones.json", "resumen_estadistico.json", "configuracion.json"}.issubset(vnames)
+
     assert client.get(f"/api/backtest/runs/{rid}/export/trades").status_code == 200
     assert client.get(f"/api/backtest/runs/{rid}/export/json").status_code == 200
     assert client.post(f"/api/backtest/runs/{rid}/pause", json={}).status_code == 403

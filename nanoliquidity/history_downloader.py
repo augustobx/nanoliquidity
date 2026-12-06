@@ -369,6 +369,36 @@ class HistoryWarehouse:
             joint_m1_bar_period=joint_m1,
         )
 
+    def get_cached_coverage(self, recompute_if_empty: bool = True) -> CoverageReport:
+        """Lee cobertura e integridad ya calculadas desde manifest.sqlite3 (<5ms) evitando re-escanear 1,100+ Parquets."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM coverage_summary").fetchall()
+            if not rows:
+                if recompute_if_empty:
+                    return self.rebuild_coverage_and_integrity()
+                items = []
+                gaps = []
+                gen_utc = datetime.now(tz=UTC).isoformat()
+            else:
+                items = [dict(r) for r in rows]
+                gen_utc = str(items[0].get("updated_utc") or datetime.now(tz=UTC).isoformat())
+                gaps = [dict(r) for r in conn.execute("SELECT asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason FROM integrity_gaps LIMIT 200").fetchall()]
+
+        specs: dict[str, Any] = {}
+        for sym in ("XAUUSD", "NAS100"):
+            sp = self.specs_dir / f"{sym}.json"
+            if sp.exists():
+                specs[sym] = json.loads(sp.read_text(encoding="utf-8"))
+
+        return CoverageReport(
+            generated_utc=gen_utc,
+            items=items,
+            gaps=gaps,
+            specs=specs,
+            joint_high_fidelity_period=_compute_joint_window(items, require_ticks=True),
+            joint_m1_bar_period=_compute_joint_window(items, require_ticks=False),
+        )
+
     def load_bars_df(self, symbol: str, timeframe: str, start_utc: int | None = None, end_utc: int | None = None) -> pd.DataFrame:
         folder = self.bars_dir / symbol / timeframe
         files = sorted(folder.glob("*.parquet"))

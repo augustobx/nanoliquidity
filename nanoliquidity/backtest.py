@@ -88,7 +88,7 @@ class BacktestStore:
     """Índice SQLite WAL para corridas de backtest, progreso real y control de pausa/cancelación."""
 
     def __init__(self, backtests_root: str | Path) -> None:
-        self.root = Path(backtests_root)
+        self.root = Path(backtests_root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "runs_index.sqlite3"
         self._lock = threading.RLock()
@@ -716,7 +716,7 @@ class BacktestRunner:
     ]:
         cfg.validate()
         base_cfg = load_config(self.base_cfg_path)
-        cov: CoverageReport = self.warehouse.rebuild_coverage_and_integrity()
+        cov: CoverageReport = self.warehouse.get_cached_coverage(recompute_if_empty=True)
         active_syms = cfg.active_symbols()
 
         # Mapear cobertura real desde cov.items
@@ -909,8 +909,7 @@ class BacktestRunner:
             raise ValueError(f"Corrida no encontrada: {run_id}")
 
         run_dir = self.store.root / run_id
-        run_db_path = Path(run_row["db_path"])
-        report_path = Path(run_row["report_path"])
+        report_path, run_db_path = _resolve_run_files(self.store, run_row)
         ckpt_path = run_dir / "checkpoint.pkl"
 
         # Construir línea de tiempo cronológica sobre cierres reales de velas M1 (con calentamiento incluido)
@@ -1186,17 +1185,35 @@ class BacktestRunner:
         os.replace(tmp, ckpt_path)
 
 
+def _resolve_run_files(store: BacktestStore, row: dict[str, Any]) -> tuple[Path, Path]:
+    """Resuelve report.json y run.sqlite3 de manera independiente del directorio de trabajo actual."""
+    rid = str(row["run_id"])
+    rp = Path(row["report_path"])
+    dp = Path(row["db_path"])
+    cand_rp = store.root / rid / "report.json"
+    cand_dp = store.root / rid / "run.sqlite3"
+    if cand_rp.exists():
+        rp = cand_rp
+    elif not rp.is_absolute():
+        rp = store.root.parent.parent / rp
+    if cand_dp.exists():
+        dp = cand_dp
+    elif not dp.is_absolute():
+        dp = store.root.parent.parent / dp
+    return rp, dp
+
+
 def load_backtest_report(store: BacktestStore, run_id: str) -> dict[str, Any]:
     row = store.get_run(run_id)
     if row is None:
         raise FileNotFoundError(f"Corrida de backtest no encontrada: {run_id}")
-    rp = Path(row["report_path"])
+    rp, dp = _resolve_run_files(store, row)
     if rp.exists():
         rep = json.loads(rp.read_text(encoding="utf-8"))
         rep["run_meta"] = row
         return rep
     # Si la corrida aún corre o fue pausada, devolver resumen parcial desde run.sqlite3
-    run_db = Database(row["db_path"])
+    run_db = Database(dp)
     open_pos = run_db.query_all("SELECT * FROM positions WHERE status='OPEN' ORDER BY open_time_utc DESC")
     closed_pos = run_db.query_all("SELECT * FROM positions WHERE status='CLOSED' ORDER BY close_time_utc DESC")
     return {
@@ -1224,21 +1241,39 @@ def get_backtest_trade_chart(
     row = store.get_run(run_id)
     if row is None:
         raise FileNotFoundError("Corrida no encontrada")
-    run_db = Database(row["db_path"])
+    _, dp = _resolve_run_files(store, row)
+    run_db = Database(dp)
     trade = run_db.query_one("SELECT * FROM positions WHERE position_id=?", (int(position_id),))
     if trade is None:
         raise FileNotFoundError("Operación virtual no encontrada")
 
+    # Navegación entre operaciones anteriores y siguientes del mismo backtest
+    all_ids_rows = run_db.query_all("SELECT position_id FROM positions ORDER BY open_time_utc ASC, position_id ASC")
+    all_ids = [int(r["position_id"]) for r in all_ids_rows]
+    cur_idx = all_ids.index(int(position_id)) if int(position_id) in all_ids else 0
+    prev_pid = all_ids[cur_idx - 1] if cur_idx > 0 else None
+    next_pid = all_ids[cur_idx + 1] if cur_idx + 1 < len(all_ids) else None
+
     sym = str(trade["symbol"])
     open_utc = int(trade["open_time_utc"])
     close_utc = int(trade.get("close_time_utc") or open_utc)
-    # Cargar velas únicamente alrededor de la operación desde el warehouse histórico local
-    bars_df = warehouse.load_bars_df(sym, timeframe, open_utc - 12 * 3600, close_utc + 2 * 3600)
+    if timeframe in ("H1", "M15"):
+        pre_s, post_s = 24 * 3600, 3 * 3600
+    elif timeframe == "M5":
+        pre_s, post_s = 12 * 3600, 2 * 3600
+    else:
+        pre_s, post_s = 2 * 3600, 3600
+
+    bars_df = warehouse.load_bars_df(sym, timeframe, open_utc - pre_s, close_utc + post_s)
     bars_list = _df_to_bars(bars_df, sym, timeframe)
-    bars_payload = [
-        {"time": int(b.open_time), "open": b.open, "high": b.high, "low": b.low, "close": b.close}
-        for b in bars_list
-    ]
+    seen_t: set[int] = set()
+    bars_payload: list[dict[str, Any]] = []
+    for b in sorted(bars_list, key=lambda x: x.open_time):
+        ot = int(b.open_time)
+        if ot in seen_t:
+            continue
+        seen_t.add(ot)
+        bars_payload.append({"time": ot, "open": b.open, "high": b.high, "low": b.low, "close": b.close})
 
     levels = run_db.query_all(
         "SELECT * FROM liquidity_levels WHERE symbol=? AND available_from_utc <= ? ORDER BY available_from_utc DESC LIMIT 40",
@@ -1256,31 +1291,106 @@ def get_backtest_trade_chart(
         "SELECT * FROM opening_ranges WHERE symbol=? AND start_utc <= ? ORDER BY start_utc DESC LIMIT 5",
         (sym, open_utc),
     )
+
     setup_id = str(trade.get("setup_id") or "")
-    setups = run_db.query_all(
-        "SELECT * FROM setups WHERE setup_id=? OR (symbol=? AND modality=?) ORDER BY created_utc DESC LIMIT 15",
-        (setup_id, sym, str(trade["modality"])),
+    selected_setup = run_db.query_one("SELECT * FROM setups WHERE setup_id=?", (setup_id,)) if setup_id else None
+    transitions = (
+        run_db.query_all("SELECT * FROM setup_transitions WHERE setup_id=? ORDER BY id ASC", (setup_id,))
+        if setup_id
+        else []
     )
-    transitions = run_db.query_all(
-        "SELECT * FROM setup_transitions WHERE setup_id=? ORDER BY id ASC",
-        (setup_id,),
-    ) if setup_id else []
+
+    # Extraer timestamp registrado de RETEST_DETECTED únicamente desde transiciones históricas reales
+    derived_retest_ts: int | None = None
+    for tr in transitions:
+        if tr.get("to_state") == "RETEST_DETECTED" and tr.get("ts_utc"):
+            try:
+                derived_retest_ts = int(datetime.fromisoformat(str(tr["ts_utc"])).astimezone(UTC).timestamp())
+            except Exception:
+                pass
+            break
+    if selected_setup is not None:
+        selected_setup = dict(selected_setup)
+        if derived_retest_ts is not None:
+            selected_setup["derived_retest_ts"] = derived_retest_ts
+
+    setups = [selected_setup] if selected_setup is not None else []
+
+    trade_enriched = dict(trade)
+    trade_enriched["open_time_arg"] = datetime.fromtimestamp(open_utc, tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART")
+    trade_enriched["close_time_arg"] = (
+        datetime.fromtimestamp(close_utc, tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART")
+        if trade.get("close_time_utc")
+        else "Abierta"
+    )
+    risk_usd = float(trade.get("risk_usd") or 0.0)
+    trade_enriched["planned_rr"] = float(trade.get("expected_rr") or trade.get("fill_rr") or 0.0)
+    trade_enriched["effective_rr"] = round(float(trade.get("net_pnl") or 0.0) / risk_usd, 2) if risk_usd > 0 else 0.0
+
+    # Transparencia de anotaciones: distinguir lo registrado vs No disponible sin fabricar nada
+    is_orb = (selected_setup or {}).get("engine_type") == "MOTOR_B_ORB" or str(trade["modality"]) == ModalityId.NASDAQ_OPENING_RANGE.value
+    annotation_audit = {
+        "nivel_liquidez": (
+            f"{selected_setup.get('source_level_type')} ({selected_setup.get('source_level_price')})"
+            if selected_setup and selected_setup.get("source_level_price") is not None
+            else "No disponible"
+        ),
+        "barrido": (
+            "No aplica (ORB)"
+            if is_orb
+            else (
+                f"{selected_setup.get('sweep_extreme')} @ {datetime.fromtimestamp(int(selected_setup['sweep_bar_time']), tz=UTC).astimezone(TZ_ARG).strftime('%H:%M ART')}"
+                if selected_setup and selected_setup.get("sweep_bar_time")
+                else "No disponible"
+            )
+        ),
+        "recuperacion": (
+            "No aplica (ORB)"
+            if is_orb
+            else (
+                datetime.fromtimestamp(int(selected_setup["reclaim_bar_time"]), tz=UTC).astimezone(TZ_ARG).strftime("%H:%M ART")
+                if selected_setup and selected_setup.get("reclaim_bar_time")
+                else "No disponible"
+            )
+        ),
+        "mss_o_ruptura": (
+            f"{selected_setup.get('mss_level')} @ {datetime.fromtimestamp(int(selected_setup['mss_bar_time']), tz=UTC).astimezone(TZ_ARG).strftime('%H:%M ART')}"
+            if selected_setup and selected_setup.get("mss_bar_time")
+            else "No disponible"
+        ),
+        "retesteo": (
+            datetime.fromtimestamp(int(selected_setup.get("retest_bar_time") or derived_retest_ts), tz=UTC).astimezone(TZ_ARG).strftime("%H:%M ART")
+            if selected_setup and (selected_setup.get("retest_bar_time") or derived_retest_ts)
+            else "No disponible"
+        ),
+        "gatillo": (
+            datetime.fromtimestamp(int(selected_setup["trigger_bar_time"]), tz=UTC).astimezone(TZ_ARG).strftime("%H:%M ART")
+            if selected_setup and selected_setup.get("trigger_bar_time")
+            else "No disponible"
+        ),
+    }
 
     return {
         "run_id": run_id,
         "symbol": sym,
         "timeframe": timeframe,
         "modality": str(trade["modality"]),
-        "mt5_error": "",
+        "mt5_error": "" if bars_payload else f"Sin velas {timeframe} en Parquet para el rango de la operación",
         "bars": bars_payload,
         "levels": levels,
         "sessions": sessions,
         "pivots": pivots,
         "opening_ranges": ors,
         "setups": setups,
+        "selected_setup": selected_setup,
         "transitions": transitions,
-        "trades": [trade],
-        "selected_trade": trade,
+        "annotation_audit": annotation_audit,
+        "trades": [trade_enriched],
+        "selected_trade": trade_enriched,
+        "prev_position_id": prev_pid,
+        "next_position_id": next_pid,
+        "trade_index": cur_idx + 1,
+        "trade_total": len(all_ids),
     }
 
 
@@ -1310,7 +1420,8 @@ def export_backtest_data(store: BacktestStore, run_id: str, kind: str) -> tuple[
         cols = ["month", "valid_days", "excluded_days", "days_ge_100_usd", "closed_count", "wins", "losses", "win_rate_pct", "profit_factor", "net_usd", "return_pct", "costs_usd", "max_drawdown_usd", "avg_daily_net_usd"]
     elif kind in ("transitions", "signals"):
         row = store.get_run(run_id)
-        run_db = Database(row["db_path"])
+        _, dp = _resolve_run_files(store, row)
+        run_db = Database(dp)
         table = "setup_transitions" if kind == "transitions" else "signals"
         rows = run_db.query_all(f"SELECT * FROM {table} ORDER BY 1 ASC")
         cols = list(rows[0].keys()) if rows else ["id"]

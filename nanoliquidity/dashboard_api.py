@@ -29,16 +29,19 @@ from .backtest import (
     load_backtest_report,
 )
 from .calendar_service import EconomicCalendarService
+from .chart_export import build_visual_audit_zip, render_trade_png
 from .config import apply_config_patch, config_public_view, load_config, save_config_atomic, utc_iso_now
 from .db import Database
 from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS
 from .exports import ExportService
 from .history_downloader import HistoricalDownloader, HistoryWarehouse
+from .liquidity import compute_sessions_and_liquidity, detect_pivots
 from .models import CloseReason, ModalityId
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
 from .parity import compute_code_manifest
 from .risk import RiskBudgetManager
-from .time_utils import TZ_ARG, UTC, arg_date_bounds
+from .strategy_orb import NasdaqORBEngine
+from .time_utils import TIMEFRAME_SECONDS, TZ_ARG, UTC, arg_date_bounds
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -452,6 +455,13 @@ def create_app(
         broker_sym = c["symbols"][symbol]["broker_symbol"]
         bars_payload: list[dict[str, Any]] = []
         mt5_error = ""
+        market_closed = False
+        market_status_message = ""
+        data_source = "MT5"
+        m5_bars_raw: list[Any] = []
+        tick_size_fallback = 0.01 if symbol == "XAUUSD" else 0.1
+        now_ts = int(datetime.now(tz=UTC).timestamp())
+        max_q_age = float(c["execution"]["max_quote_age_seconds"])
 
         trade_obj: dict[str, Any] | None = None
         cutoff_utc: int | None = None
@@ -463,7 +473,12 @@ def create_app(
             broker_sym = c["symbols"][symbol]["broker_symbol"]
             cutoff_utc = int(trade_obj["open_time_utc"])
 
-        def _fetch_bars(gw: MT5Gateway) -> list[dict[str, Any]]:
+        def _fetch_bars(gw: MT5Gateway) -> dict[str, Any]:
+            nonlocal m5_bars_raw, tick_size_fallback, market_closed, market_status_message
+            spec = gw.ensure_symbol(broker_sym)
+            if spec is not None and spec.trade_tick_size > 0:
+                tick_size_fallback = spec.trade_tick_size
+            quote = gw.get_tick(symbol, broker_sym)
             if trade_obj is not None:
                 open_dt = datetime.fromtimestamp(int(trade_obj["open_time_utc"]) - 12 * 3600, tz=UTC)
                 end_ts = int(trade_obj["close_time_utc"] or datetime.now(tz=UTC).timestamp()) + 2 * 3600
@@ -471,21 +486,62 @@ def create_app(
                 bars = gw.get_bars_range(symbol, broker_sym, timeframe, open_dt, end_dt) or []
             else:
                 bars = gw.get_bars(symbol, broker_sym, timeframe, 300) or []
-            return [
-                {
-                    "time": int(b.open_time),
-                    "open": b.open,
-                    "high": b.high,
-                    "low": b.low,
-                    "close": b.close,
-                }
-                for b in bars
-            ]
+                m5_bars_raw = gw.get_bars(symbol, broker_sym, "M5", 900) or []
+
+            if quote is None or (now_ts - quote.time_utc) > max_q_age or (spec is not None and spec.trade_mode != 4):
+                market_closed = True
+                market_status_message = (
+                    "Mercado cerrado o sin cotización fresca en MT5 — mostrando últimas velas reales disponibles."
+                    if bars
+                    else "Mercado cerrado y sin velas recibidas desde MT5."
+                )
+            else:
+                market_closed = False
+                market_status_message = f"Mercado abierto · Bid {quote.bid} / Ask {quote.ask}"
+
+            seen_t: set[int] = set()
+            clean: list[dict[str, Any]] = []
+            for b in sorted(bars, key=lambda x: x.open_time):
+                ot = int(b.open_time)
+                if ot in seen_t:
+                    continue
+                seen_t.add(ot)
+                clean.append({"time": ot, "open": b.open, "high": b.high, "low": b.low, "close": b.close})
+            return {"bars": clean}
 
         try:
-            bars_payload = _with_mt5(_fetch_bars)
+            bars_payload = _with_mt5(_fetch_bars)["bars"]
         except HTTPException as exc:
             mt5_error = str(exc.detail)
+            market_closed = True
+
+        # Respaldo al almacén Parquet local cuando MT5 no entrega velas o está desconectado
+        if not bars_payload:
+            from .models import Bar as _Bar
+
+            df_wh = warehouse.load_bars_df(symbol, timeframe)
+            if len(df_wh) > 0:
+                tail = df_wh.tail(300)
+                seen_t = set()
+                for row in tail.itertuples(index=False):
+                    ot = int(row.open_time)
+                    if ot in seen_t:
+                        continue
+                    seen_t.add(ot)
+                    bars_payload.append({"time": ot, "open": float(row.open), "high": float(row.high), "low": float(row.low), "close": float(row.close)})
+                data_source = "HISTORIAL_PARQUET"
+                market_closed = True
+                if not market_status_message:
+                    market_status_message = (
+                        f"Mercado cerrado / terminal MT5 no disponible ({mt5_error or 'sin feed vivo'}) — "
+                        "mostrando últimas velas reales del almacén Parquet."
+                    )
+                if not m5_bars_raw:
+                    m5_df = warehouse.load_bars_df(symbol, "M5").tail(900)
+                    for r5 in m5_df.itertuples(index=False):
+                        m5_bars_raw.append(_Bar(symbol, "M5", int(r5.open_time), int(r5.close_time), float(r5.open), float(r5.high), float(r5.low), float(r5.close), int(getattr(r5, "tick_volume", 0)), int(getattr(r5, "spread", 0))))
+            elif not market_status_message:
+                market_status_message = mt5_error or f"Sin velas disponibles para {symbol} {timeframe}"
 
         # Niveles de liquidez válidos en el momento (sin niveles futuros en replay histórico!)
         if cutoff_utc is not None:
@@ -523,6 +579,83 @@ def create_app(
                 (symbol,),
             )
 
+        # Solo lectura: si la DB viva aún no tiene niveles calculados por el motor pero hay >= 40 barras M5, calcularlos visualmente desde liquidity.py
+        if not levels and not sessions and len(m5_bars_raw) >= 40:
+            ref_ts = int(m5_bars_raw[-1].close_time)
+            comp_sess, comp_lvls = compute_sessions_and_liquidity(
+                symbol,
+                m5_bars_raw,
+                ref_ts,
+                tick_size_fallback,
+                int(c["strategy_liquidity"]["level_consolidate_ticks"]),
+                {},
+            )
+            sessions = [
+                {
+                    "session_id": s.session_id,
+                    "symbol": s.symbol,
+                    "session_name": s.session_name,
+                    "operational_date": s.operational_date,
+                    "start_utc": s.start_utc,
+                    "end_utc": s.end_utc,
+                    "high": s.high,
+                    "low": s.low,
+                    "status": s.status,
+                }
+                for s in comp_sess[-12:]
+            ]
+            levels = [
+                {
+                    "level_id": lv.level_id,
+                    "symbol": lv.symbol,
+                    "level_type": lv.level_type,
+                    "direction_side": lv.direction_side,
+                    "price": lv.price,
+                    "formed_at_utc": lv.formed_at_utc,
+                    "available_from_utc": lv.available_from_utc,
+                    "origin_session": lv.origin_session,
+                    "operational_date": lv.operational_date,
+                    "status": lv.status.value,
+                    "merged_labels_json": json.dumps(lv.merged_labels or [lv.level_type]),
+                }
+                for lv in comp_lvls[-40:]
+            ]
+            if symbol == "NAS100" and not ors:
+                orb_ro = NasdaqORBEngine(c)._compute_or_state(m5_bars_raw, ref_ts, set())
+                ors = [
+                    {
+                        "or_id": orb_ro.or_id,
+                        "symbol": orb_ro.symbol,
+                        "operational_date": orb_ro.operational_date,
+                        "start_utc": orb_ro.start_utc,
+                        "end_utc": orb_ro.end_utc,
+                        "or_high": orb_ro.or_high,
+                        "or_low": orb_ro.or_low,
+                        "amplitude": orb_ro.amplitude,
+                        "status": orb_ro.status,
+                    }
+                ]
+
+        if not pivots and len(bars_payload) >= 10:
+            from .models import Bar as _Bar2
+
+            tf_s = TIMEFRAME_SECONDS[timeframe]
+            p_bars = [_Bar2(symbol, timeframe, int(b["time"]), int(b["time"]) + tf_s, float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])) for b in bars_payload]
+            ref_p_ts = p_bars[-1].close_time
+            pivots = [
+                {
+                    "pivot_id": f"{symbol}:{timeframe}:{pv.bar_open_time}",
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "kind": pv.kind,
+                    "price": pv.price,
+                    "bar_open_time": pv.bar_open_time,
+                    "bar_close_time": pv.bar_close_time,
+                    "confirmed_at_utc": pv.confirmed_at_utc,
+                }
+                for pv in detect_pivots(p_bars, 2, 2, ref_p_ts)[-40:]
+            ]
+
         setups = db.query_all(
             "SELECT * FROM setups WHERE symbol = ? ORDER BY created_utc DESC LIMIT 30",
             (symbol,),
@@ -531,18 +664,38 @@ def create_app(
             "SELECT * FROM positions WHERE symbol = ? AND modality = ? ORDER BY open_time_utc DESC LIMIT 30",
             (symbol, modality),
         )
+        selected_setup = None
+        transitions: list[dict[str, Any]] = []
+        if trade_obj is not None and trade_obj.get("setup_id"):
+            sid = str(trade_obj["setup_id"])
+            selected_setup = db.query_one("SELECT * FROM setups WHERE setup_id=?", (sid,))
+            transitions = db.query_all("SELECT * FROM setup_transitions WHERE setup_id=? ORDER BY id ASC", (sid,))
+            if selected_setup is not None:
+                setups = [selected_setup]
+
+        last_bar_arg = (
+            datetime.fromtimestamp(int(bars_payload[-1]["time"]), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M ART")
+            if bars_payload
+            else ""
+        )
 
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "modality": modality,
             "mt5_error": mt5_error,
+            "market_closed": market_closed,
+            "market_status_message": market_status_message,
+            "data_source": data_source,
+            "last_bar_arg": last_bar_arg,
             "bars": bars_payload,
             "levels": levels,
             "sessions": sessions,
             "pivots": pivots,
             "opening_ranges": ors,
             "setups": setups,
+            "selected_setup": selected_setup,
+            "transitions": transitions,
             "trades": trades,
             "selected_trade": trade_obj,
         }
@@ -717,8 +870,11 @@ def create_app(
         return d
 
     @app.get("/api/backtest/coverage")
-    def api_backtest_coverage(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
-        cov = warehouse.rebuild_coverage_and_integrity()
+    def api_backtest_coverage(
+        refresh: bool = Query(False),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cov = warehouse.rebuild_coverage_and_integrity() if refresh else warehouse.get_cached_coverage(recompute_if_empty=True)
         return {
             "coverage": _format_cov(cov),
             "download_state": dict(dl_state),
@@ -815,7 +971,7 @@ def create_app(
         body: BacktestStartBody,
         _sess: dict[str, Any] = Depends(require_csrf),
     ) -> dict[str, Any]:
-        cov = warehouse.rebuild_coverage_and_integrity()
+        cov = warehouse.get_cached_coverage(recompute_if_empty=True)
         start_u, end_u = _resolve_bt_window(body, cov)
         c_live = get_cfg()
         bt_cfg = BacktestRunConfig(
@@ -919,6 +1075,45 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/trade-image/{position_id}")
+    def api_backtest_trade_image(
+        run_id: str,
+        position_id: int,
+        tf: str = Query("M15"),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        if tf not in ("M1", "M15"):
+            raise HTTPException(status_code=400, detail="La imagen de auditoría admite únicamente M15 o M1")
+        try:
+            payload = get_backtest_trade_chart(warehouse, bt_store, run_id, position_id, tf)
+            png_bytes = render_trade_png(payload, tf)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return Response(
+            png_bytes,
+            media_type="image/png",
+            headers={"Content-Disposition": f"attachment; filename=op_{position_id}_{tf}.png"},
+        )
+
+    @app.get("/api/backtest/runs/{run_id}/export/visual-audit.zip")
+    def api_backtest_visual_audit_zip(
+        run_id: str,
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        try:
+            fn, zip_bytes = build_visual_audit_zip(warehouse, bt_store, run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return Response(
+            zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f"attachment; filename={fn}"},
+        )
 
     @app.get("/api/backtest/runs/{run_id}/export/{kind}")
     def api_backtest_export(

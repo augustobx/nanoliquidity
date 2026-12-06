@@ -45,6 +45,7 @@
     btTradeChart: null,
     btTradeChartTf: "M5",
     btPollTimer: null,
+    chartPollTimer: null,
     btForm: {
       period_preset: "max_high_fidelity",
       from_date: "",
@@ -648,7 +649,7 @@
             <label><input type="checkbox" class="ch-ov" data-ov="pivots" ${ov.pivots ? "checked" : ""}/> Pivotes 2+2</label>
             <label><input type="checkbox" class="ch-ov" data-ov="setups" ${ov.setups ? "checked" : ""}/> Barridos / MSS / Rupturas</label>
           </div>
-          ${cd && cd.mt5_error ? `<div class="bh-alert bh-alert--warning" style="margin-bottom:10px">${esc(cd.mt5_error)}</div>` : ""}
+          ${cd && cd.market_status_message ? `<div class="bh-alert ${cd.market_closed ? "bh-alert--warning" : "bh-alert--info"}" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><span><strong>${cd.market_closed ? "Mercado cerrado" : "En tiempo real"} (${esc(cd.data_source || "MT5")}):</strong> ${esc(cd.market_status_message)}</span><span class="mono" style="font-size:12px;">Última vela: ${esc(cd.last_bar_arg || "—")} · ${(cd.bars || []).length} velas</span></div>` : ""}
           <div id="nl-main-chart" class="nl-chart-box"></div>
         </div>
       </div>
@@ -1073,7 +1074,8 @@
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/daily">CSV Días</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/monthly">CSV Meses</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/transitions">CSV Transiciones</a>
-                <a class="bh-btn bh-btn-primary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/json">Exportar JSON</a>
+                <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/json">Exportar JSON</a>
+                <a id="bt-export-visual-zip" class="bh-btn bh-btn-primary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/visual-audit.zip">Exportar auditoría visual (ZIP)</a>
               </div>
             </div>
 
@@ -1116,32 +1118,58 @@
             <h4>Operaciones Virtuales (${(rep.trades || []).length})</h4>
             <div class="overflow-x-auto custom-scrollbar" style="margin-bottom:16px;">
               <table class="nl-table min-w-1000">
-                <thead><tr><th>#</th><th>Modalidad</th><th>Símbolo</th><th>Dir</th><th>Lotes</th><th>Entrada</th><th>Salida</th><th>Neto USD</th><th>Cierre</th><th>Verificación</th><th>Apertura ART</th><th>Gráfico</th></tr></thead>
+                <thead><tr><th>#</th><th>Modalidad</th><th>Símbolo</th><th>Dir</th><th>Lotes</th><th>Entrada</th><th>Salida</th><th>Neto USD</th><th>Cierre</th><th>Verificación</th><th>Apertura ART</th><th>Acciones</th></tr></thead>
                 <tbody>
-                  ${(rep.trades || []).map((t) => `<tr><td class="mono">${t.position_id}</td><td>${esc(MODALITY_LABELS[t.modality] || t.modality)}</td><td><strong>${esc(t.symbol)}</strong></td><td>${chip(t.direction, t.direction === "BUY" ? "success" : "danger")}</td><td class="mono">${t.volume}</td><td class="mono">${t.entry_price}</td><td class="mono">${t.exit_price}</td><td class="mono ${t.net_pnl >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(t.net_pnl)}</td><td>${esc(t.close_reason)}</td><td>${chip(t.verification_status, t.verification_status === "VERIFIED" ? "success" : "warning")}</td><td class="mono">${esc(t.open_time_arg)}</td><td><button class="bh-btn bh-btn-primary bh-btn-small bt-open-trade-chart" data-pid="${t.position_id}">Ver en gráfico</button></td></tr>`).join("") || '<tr><td colspan="12">Sin operaciones ejecutadas en este rango.</td></tr>'}
+                  ${(rep.trades || []).map((t) => `<tr><td class="mono">${t.position_id}</td><td>${esc(MODALITY_LABELS[t.modality] || t.modality)}</td><td><strong>${esc(t.symbol)}</strong></td><td>${chip(t.direction, t.direction === "BUY" ? "success" : "danger")}</td><td class="mono">${t.volume}</td><td class="mono">${t.entry_price}</td><td class="mono">${t.exit_price}</td><td class="mono ${t.net_pnl >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(t.net_pnl)}</td><td>${esc(t.close_reason)}</td><td>${chip(t.verification_status, t.verification_status === "VERIFIED" ? "success" : "warning")}</td><td class="mono">${esc(t.open_time_arg)}</td><td><div style="display:flex;gap:6px;flex-wrap:wrap;"><button class="bh-btn bh-btn-primary bh-btn-small bt-open-trade-chart" data-pid="${t.position_id}">Ver en gráfico</button><button class="bh-btn bh-btn-secondary bh-btn-small bt-dl-trade-img" data-pid="${t.position_id}">Descargar imagen</button></div></td></tr>`).join("") || '<tr><td colspan="12">Sin operaciones ejecutadas en este rango.</td></tr>'}
                 </tbody>
               </table>
             </div>
 
-            ${state.btTradeChart ? `
-              <div class="nl-card" style="margin-top:12px;">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                  <h4>Reconstrucción Histórica de Decisión — Operación #${esc(state.btTradeChart.selected_trade?.position_id)} (${esc(state.btTradeChart.symbol)} ${esc(state.btTradeChartTf)})</h4>
+            ${state.btTradeChart ? (() => {
+              const tc = state.btTradeChart;
+              const tr = tc.selected_trade || {};
+              const aa = tc.annotation_audit || {};
+              const effR = tr.effective_rr != null ? Number(tr.effective_rr).toFixed(2) : "—";
+              const planR = tr.planned_rr != null ? Number(tr.planned_rr).toFixed(2) : Number(tr.expected_rr || 0).toFixed(2);
+              return `
+              <div class="nl-card" id="bt-trade-replay-card" style="margin-top:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+                  <div>
+                    <h4 style="margin:0;">Reconstrucción Histórica — Operación #${esc(tr.position_id)} (${esc(tc.symbol)} ${esc(state.btTradeChartTf)}) · ${chip(tr.direction, tr.direction === "BUY" ? "success" : "danger")} ${chip((tr.net_pnl >= 0 ? "+" : "") + fmtUsd(tr.net_pnl), tr.net_pnl >= 0 ? "success" : "danger")}</h4>
+                    <div style="font-size:12.5px;color:var(--text-subtle);margin-top:4px;">${esc(MODALITY_LABELS[tr.modality] || tr.modality)} · Operación ${tc.trade_index || 1} de ${tc.trade_total || 1} · Apertura: <span class="mono">${esc(tr.open_time_arg || "—")}</span> · Cierre: <span class="mono">${esc(tr.close_time_arg || "—")}</span></div>
+                  </div>
                   <div class="nl-toolbar">
+                    <button id="bt-nav-prev" class="bh-btn bh-btn-secondary bh-btn-small" ${tc.prev_position_id ? `data-pid="${tc.prev_position_id}"` : "disabled"}>← Anterior</button>
+                    <button id="bt-nav-next" class="bh-btn bh-btn-secondary bh-btn-small" ${tc.next_position_id ? `data-pid="${tc.next_position_id}"` : "disabled"}>Siguiente →</button>
                     <select id="bt-chart-tf" class="nl-select">
                       ${["M1", "M5", "M15", "H1"].map((tf) => `<option value="${tf}" ${state.btTradeChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
                     </select>
+                    <button id="bt-replay-dl-img" class="bh-btn bh-btn-primary bh-btn-small" data-pid="${esc(tr.position_id)}">Descargar imagen (M15 + M1)</button>
                   </div>
                 </div>
-                <div id="bt-trade-chart" style="width:100%;height:520px;"></div>
+                <div class="nl-audit-strip">
+                  <div class="nl-audit-item"><strong>Entrada / Salida</strong><span class="mono">${esc(tr.entry_price)} → ${esc(tr.exit_price)}</span></div>
+                  <div class="nl-audit-item"><strong>SL / TP Originales</strong><span class="mono">${esc(tr.sl_initial)} / ${esc(tr.tp_initial)}</span></div>
+                  <div class="nl-audit-item"><strong>RR Plan. / Efectivo</strong><span class="mono">${planR}R / ${effR}R</span></div>
+                  <div class="nl-audit-item"><strong>MFE / MAE</strong><span class="mono">${fmtUsd(tr.mfe_usd)} (${Number(tr.mfe_r || 0).toFixed(2)}R) / ${fmtUsd(tr.mae_usd)} (${Number(tr.mae_r || 0).toFixed(2)}R)</span></div>
+                  <div class="nl-audit-item"><strong>Nivel Liquidez</strong><span>${esc(aa.nivel_liquidez || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>Barrido / Recup.</strong><span>${esc(aa.barrido || "No disponible")} · ${esc(aa.recuperacion || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>MSS / Ruptura · Retesteo</strong><span>${esc(aa.mss_o_ruptura || "No disponible")} · ${esc(aa.retesteo || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>Gatillo M1</strong><span>${esc(aa.gatillo || "No disponible")}</span></div>
+                </div>
+                <div class="nl-narrative-box" style="margin-bottom:12px;">
+                  <strong>Motivo entrada:</strong> ${esc(tr.entry_reason || "No disponible")}<br/>
+                  <strong>Motivo cierre (${esc(tr.close_reason || "—")}):</strong> Salida ejecutada en ${esc(tr.exit_price)} (${fmtUsd(tr.net_pnl)}, riesgo reservado ${fmtUsd(tr.risk_usd)}).
+                </div>
+                <div id="bt-trade-chart" class="nl-chart-box"></div>
                 <div class="overflow-x-auto custom-scrollbar" style="margin-top:12px;">
                   <table class="nl-table">
                     <thead><tr><th>Instante UTC</th><th>De estado</th><th>A estado</th><th>Motivo</th></tr></thead>
-                    <tbody>${(state.btTradeChart.transitions || []).map((tr) => `<tr><td class="mono">${esc(tr.ts_utc)}</td><td>${esc(tr.from_state)}</td><td><strong>${esc(tr.to_state)}</strong></td><td>${esc(tr.reason)}</td></tr>`).join("")}</tbody>
+                    <tbody>${(tc.transitions || []).map((trRow) => `<tr><td class="mono">${esc(trRow.ts_utc)}</td><td>${esc(trRow.from_state)}</td><td><strong>${esc(trRow.to_state)}</strong></td><td>${esc(trRow.reason)}</td></tr>`).join("")}</tbody>
                   </table>
                 </div>
-              </div>
-            ` : ""}
+              </div>`;
+            })() : ""}
 
             <h4>Jornadas del Período (${(rep.daily_breakdown || []).length})</h4>
             <div class="overflow-x-auto custom-scrollbar">
@@ -1300,12 +1328,16 @@
     });
 
     if (state.screen === "charts") {
-      document.getElementById("ch-reload")?.addEventListener("click", async () => {
+      const reloadChart = async () => {
         state.chartParams.symbol = document.getElementById("ch-symbol").value;
         state.chartParams.timeframe = document.getElementById("ch-tf").value;
         state.chartParams.modality = document.getElementById("ch-mod").value;
         state.chartParams.trade_id = document.getElementById("ch-trade").value;
         await fetchChartData();
+      };
+      document.getElementById("ch-reload")?.addEventListener("click", reloadChart);
+      ["ch-symbol", "ch-tf", "ch-mod", "ch-trade"].forEach((id) => {
+        document.getElementById(id)?.addEventListener("change", reloadChart);
       });
       document.querySelectorAll(".ch-ov").forEach((cb) => {
         cb.addEventListener("change", () => {
@@ -1496,7 +1528,23 @@
       }));
       document.querySelectorAll(".bt-open-trade-chart").forEach((b) => b.addEventListener("click", async () => {
         await fetchBacktestTradeChart(state.btSelectedRunId, Number(b.getAttribute("data-pid")), state.btTradeChartTf);
+        document.getElementById("bt-trade-replay-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }));
+      document.querySelectorAll(".bt-dl-trade-img").forEach((b) => b.addEventListener("click", () => {
+        triggerTradePngDownloads(state.btSelectedRunId, Number(b.getAttribute("data-pid")));
+      }));
+      document.getElementById("bt-replay-dl-img")?.addEventListener("click", (e) => {
+        const pid = Number(e.currentTarget.getAttribute("data-pid"));
+        if (pid) triggerTradePngDownloads(state.btSelectedRunId, pid);
+      });
+      document.getElementById("bt-nav-prev")?.addEventListener("click", async (e) => {
+        const pid = Number(e.currentTarget.getAttribute("data-pid"));
+        if (pid) await fetchBacktestTradeChart(state.btSelectedRunId, pid, state.btTradeChartTf);
+      });
+      document.getElementById("bt-nav-next")?.addEventListener("click", async (e) => {
+        const pid = Number(e.currentTarget.getAttribute("data-pid"));
+        if (pid) await fetchBacktestTradeChart(state.btSelectedRunId, pid, state.btTradeChartTf);
+      });
       document.getElementById("bt-chart-tf")?.addEventListener("change", async (e) => {
         state.btTradeChartTf = e.target.value;
         if (state.btTradeChart?.selected_trade?.position_id) {
@@ -1506,9 +1554,29 @@
     }
   }
 
+  function triggerTradePngDownloads(runId, positionId) {
+    ["M15", "M1"].forEach((tf, idx) => {
+      setTimeout(() => {
+        const a = document.createElement("a");
+        a.href = "/api/backtest/runs/" + encodeURIComponent(runId) + "/trade-image/" + encodeURIComponent(positionId) + "?tf=" + tf;
+        a.download = "op_" + positionId + "_" + tf + ".png";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }, idx * 250);
+    });
+    toast("Generando descargas PNG (M15 y M1) para operación #" + positionId, "ok");
+  }
+
   async function loadScreenDataIfNeeded() {
     if (state.btPollTimer) { clearInterval(state.btPollTimer); state.btPollTimer = null; }
-    if (state.screen === "charts") await fetchChartData();
+    if (state.chartPollTimer) { clearInterval(state.chartPollTimer); state.chartPollTimer = null; }
+    if (state.screen === "charts") {
+      await fetchChartData();
+      state.chartPollTimer = setInterval(() => {
+        if (state.screen === "charts" && !state.chartParams.trade_id) fetchChartData();
+      }, 10000);
+    }
     else if (state.screen === "history") await fetchHistoryData();
     else if (state.screen === "comparisons") await fetchComparisonsData();
     else if (state.screen === "backtest") {

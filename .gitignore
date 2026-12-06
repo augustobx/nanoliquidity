@@ -13,6 +13,7 @@ __pycache__/
 *.sqlite3-wal
 *.db
 *.lock
+*.pid
 *.log
 *.parquet
 *.pkl
@@ -32,3 +33,4 @@ local_auth.json
 *.zip
 .coverage
 htmlcov/
+backups/

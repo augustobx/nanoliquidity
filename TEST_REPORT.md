@@ -2,7 +2,7 @@
 
 **Fecha de ejecución**: 2026-12-06  
 **Entorno**: Windows / Python 3.13.6 / pytest 8.4.2 / SQLite WAL  
-**Resultado global**: **23/23 pruebas aprobadas (`23 passed in 62.64s`)** con `FakeMT5Gateway`, `VirtualBrokerGateway`, `HistoryWarehouse` y FastAPI `TestClient`.
+**Resultado global**: **23/23 pruebas aprobadas (`23 passed in 61.66s`)** con `FakeMT5Gateway`, `VirtualBrokerGateway`, `HistoryWarehouse` y FastAPI `TestClient`, más **verificación visual real en Chrome `158.0.8127.108` vía CDP (`0` errores de consola/HTTP, PNG M15/M1 y ZIP visual de 34 imágenes validados)**.
 
 ## 1. Cobertura por Archivo y Escenario
 

@@ -47,7 +47,8 @@ Esto alinea exactamente la medianoche `00:00` del servidor MT5 con el rollover b
 | `nanoliquidity/history_downloader.py` | Descarga incremental MT5 (`H1`/`M15`/`M5`/`M1` + ticks Bid/Ask + calendario USD) en Parquet + `manifest.sqlite3` |
 | `nanoliquidity/virtual_broker.py` | Broker Virtual compatible con `MT5Gateway` (ticks reales, gaps, slippage, latencia, swaps rollover y ambigüedad OHLC) |
 | `nanoliquidity/parity.py` | Grabador de trazas Demo (`ParityRecorder`) y auditor determinista de paridad (`verify_trace_parity`) |
-| `nanoliquidity/backtest.py` | Orquestador de backtesting con motor único (`NanoLiquidityEngine`), checkpoints pausa/reanudación, informes y replay gráfico |
+| `nanoliquidity/backtest.py` | Orquestador de backtesting con motor único (`NanoLiquidityEngine`), checkpoints pausa/reanudación, informes y replay gráfico independiente del CWD (`_resolve_run_files`) |
+| `nanoliquidity/chart_export.py` | Generación de PNG M15/M1 en tema claro (`render_trade_png`) y ZIP de auditoría visual (`build_visual_audit_zip`) |
 | `nanoliquidity/engine.py` | Loop principal autónomo (compartido entre `MONITOR_ONLY`, `DEMO_ORDERS` y `BACKTEST`) |
 | `nanoliquidity/exports.py` | Generación de CSV, JSON y ZIP de diagnóstico libre de credenciales |
 | `nanoliquidity/dashboard_api.py` | FastAPI + WebSocket `/ws/live` + endpoints `/api/backtest/*` + PBKDF2 + CSRF + SPA estática |

@@ -1,7 +1,7 @@
 # Limitaciones Conocidas — NanoLiquidity V1.0
 
-1. **Inspección visual en navegador Chrome (`BLOCKED` en esta sesión)**:
-   - La automatización de navegador (`DevToolsActivePort`) no estaba habilitada en el Chrome local durante la auditoría, por lo que no se pudieron capturar capturas de pantalla reales de la interfaz ni verificar visualmente el renderizado de Canvas 2D / Lightweight Charts en Chrome vivo. Todos los endpoints HTTP, WebSocket `/ws/live`, políticas CSP y archivos estáticos (`index.html`, `app.js`, `charts.js`, `login_scene.js`, `lightweight-charts.js`, `logo-nanolabs.svg`) sí fueron servidos y validados mediante `TestClient`.
+1. **Verificación visual en navegador real**:
+   - Resuelto mediante ejecución real controlada con Google Chrome `158.0.8127.108` (`--headless=new` + Chrome DevTools Protocol sobre perfil temporal aislado), validando `0` errores JS/HTTP, dimensiones reales de `<canvas>`, renderizado no vacío de `XAUUSD`, `NAS100`, cambios `M1/M5/M15/H1`, curvas Equity/Drawdown, reconstrucción histórica (`BUY` y `SELL`) con niveles, SL/TP, cuadros de riesgo/beneficio y exportaciones PNG (`M15`/`M1`) + ZIP visual (`34` imágenes + CSV/JSON).
 2. **Limitación nativa de la biblioteca Python `MetaTrader5` para calendario y sesiones**:
    - Confirmado empíricamente: el paquete Python `MetaTrader5==5.0.5370` no expone `CalendarValueHistory` ni `SymbolInfoSessionTrade`.
    - Solución implementada: consumo por defecto del calendario gratuito `https://nfs.faireconomy.media/ff_calendar_thisweek.json` (con verificación estricta de vigencia y cobertura semanal) y provisión del adaptador MQL5 `mql5/NanoLiquidityCalendarExporter.mq5` para exportar calendario y sesiones nativas desde el terminal cuando el operador lo desee.
