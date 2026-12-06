@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .clock import Clock, RealClock
 from .models import ModalityId
 
 
@@ -373,29 +374,51 @@ MIGRATIONS: list[tuple[int, str]] = [
 class Database:
     """Administrador SQLite WAL seguro para acceso concurrente entre motor y dashboard."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, clock: Clock | None = None, keep_open: bool | None = None) -> None:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.clock: Clock = clock or RealClock()
         self._lock = threading.RLock()
         self._dedupe_cache: dict[tuple[str, str, str, str], str] = {}
+        self._keep_open = bool(getattr(self.clock, "is_virtual", False)) if keep_open is None else bool(keep_open)
+        self._shared_conn: sqlite3.Connection | None = None
         self.migrate()
 
-    def connect(self, read_only: bool = False) -> sqlite3.Connection:
+    def _raw_connect(self, read_only: bool = False) -> sqlite3.Connection:
         if read_only:
             conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
         else:
             conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.row_factory = sqlite3.Row
         return conn
 
+    def connect(self, read_only: bool = False) -> sqlite3.Connection:
+        return self._raw_connect(read_only=read_only)
+
+    def _get_rw_conn(self) -> tuple[sqlite3.Connection, bool]:
+        if self._keep_open:
+            if self._shared_conn is None:
+                c = self._raw_connect(read_only=False)
+                c.execute("PRAGMA synchronous=NORMAL")
+                self._shared_conn = c
+            return self._shared_conn, False
+        return self._raw_connect(read_only=False), True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._shared_conn is not None:
+                try:
+                    self._shared_conn.close()
+                except Exception:
+                    pass
+                self._shared_conn = None
+
     @contextmanager
     def transaction(self, immediate: bool = True) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            conn = self.connect(read_only=False)
+            conn, should_close = self._get_rw_conn()
             try:
                 conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield conn
@@ -407,29 +430,36 @@ class Database:
                     pass
                 raise
             finally:
-                conn.close()
+                if should_close:
+                    conn.close()
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        conn = self.connect(read_only=False)
-        try:
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        with self._lock:
+            conn, should_close = self._get_rw_conn()
+            try:
+                rows = conn.execute(sql, params).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                if should_close:
+                    conn.close()
 
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
-        conn = self.connect(read_only=False)
-        try:
-            row = conn.execute(sql, params).fetchone()
-            return dict(row) if row is not None else None
-        finally:
-            conn.close()
+        with self._lock:
+            conn, should_close = self._get_rw_conn()
+            try:
+                row = conn.execute(sql, params).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                if should_close:
+                    conn.close()
 
     def migrate(self) -> None:
-        from .config import utc_iso_now
+        now_iso = self.clock.iso_now()
 
         with self._lock:
-            conn = self.connect(read_only=False)
+            conn = self._raw_connect(read_only=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             try:
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_utc TEXT NOT NULL)"
@@ -443,7 +473,7 @@ class Database:
                     conn.executescript(sql)
                     conn.execute(
                         "INSERT INTO schema_migrations(version, applied_utc) VALUES(?, ?)",
-                        (version, utc_iso_now()),
+                        (version, now_iso),
                     )
 
                 row = conn.execute("SELECT id FROM engine_state WHERE id=1").fetchone()
@@ -454,7 +484,7 @@ class Database:
                             id, status, operational_mode, priority_next_gold, heartbeat_utc
                         ) VALUES(1, 'DETENIDO', 'MONITOR_ONLY', ?, ?)
                         """,
-                        (ModalityId.GOLD_LIQUIDITY_TREND.value, utc_iso_now()),
+                        (ModalityId.GOLD_LIQUIDITY_TREND.value, now_iso),
                     )
             finally:
                 conn.close()
@@ -470,8 +500,6 @@ class Database:
         dedupe_key: str | None = None,
     ) -> bool:
         """Registra evento de auditoría evitando saturar con mensajes idénticos repetidos."""
-        from .config import utc_iso_now
-
         if dedupe_key is not None:
             sig = (level, category, modality, symbol)
             if self._dedupe_cache.get(sig) == dedupe_key:
@@ -484,6 +512,6 @@ class Database:
                 INSERT INTO audit_events(ts_utc, level, category, modality, symbol, message, detail_json)
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 """,
-                (utc_iso_now(), level, category, modality, symbol, message, json.dumps(detail or {}, ensure_ascii=False, default=str)),
+                (self.clock.iso_now(), level, category, modality, symbol, message, json.dumps(detail or {}, ensure_ascii=False, default=str)),
             )
         return True

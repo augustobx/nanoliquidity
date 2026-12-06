@@ -11,6 +11,7 @@ class OperationalMode(str, Enum):
     MONITOR_ONLY = "MONITOR_ONLY"
     DEMO_ORDERS = "DEMO_ORDERS"
     PAUSED = "PAUSED"
+    BACKTEST = "BACKTEST"
 
 
 class ModalityId(str, Enum):

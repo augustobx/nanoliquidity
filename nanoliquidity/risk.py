@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any
 
+from .clock import Clock, RealClock
 from .db import Database
 from .models import LevelStatus, LiquidityLevel, ModalityId, QuoteTick, Side, SymbolSpec
 from .mt5_gateway import MT5Gateway
@@ -317,9 +318,10 @@ class BudgetSnapshot:
 class RiskBudgetManager:
     """Gestiona atómicamente el presupuesto diario (00:00 ART), exposición y prioridad alternada V1/V2."""
 
-    def __init__(self, db: Database, cfg: dict[str, Any]) -> None:
+    def __init__(self, db: Database, cfg: dict[str, Any], clock: Clock | None = None) -> None:
         self.db = db
         self.cfg = cfg
+        self.clock: Clock = clock or db.clock
 
     def get_budget_snapshot(self, now_utc: int) -> BudgetSnapshot:
         day_start, day_end, arg_date = arg_day_bounds(datetime.fromtimestamp(now_utc, tz=UTC))
@@ -392,8 +394,6 @@ class RiskBudgetManager:
         now_utc: int,
     ) -> tuple[bool, str | None, str]:
         """Comprueba límites y reserva presupuesto atómicamente dentro de una transacción IMMEDIATE."""
-        from .config import utc_iso_now
-
         day_start, day_end, _ = arg_day_bounds(datetime.fromtimestamp(now_utc, tz=UTC))
         risk_cfg = self.cfg["risk"]
         daily_budget = float(risk_cfg["daily_loss_budget_usd"])
@@ -438,13 +438,11 @@ class RiskBudgetManager:
                 INSERT INTO risk_reservations(reservation_id, modality, setup_id, symbol, amount_usd, status, created_utc)
                 VALUES(?, ?, ?, ?, ?, 'PENDING', ?)
                 """,
-                (res_id, modality, setup_id, symbol, amount_usd, utc_iso_now()),
+                (res_id, modality, setup_id, symbol, amount_usd, self.clock.iso_now()),
             )
             return True, res_id, "Reserva atómica confirmada"
 
     def release_reservation(self, reservation_id: str, new_status: str = "RELEASED", position_id: int | None = None) -> None:
-        from .config import utc_iso_now
-
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
@@ -452,7 +450,7 @@ class RiskBudgetManager:
                 SET status = ?, position_id = COALESCE(?, position_id), released_utc = ?
                 WHERE reservation_id = ?
                 """,
-                (new_status, position_id, utc_iso_now(), reservation_id),
+                (new_status, position_id, self.clock.iso_now(), reservation_id),
             )
 
     def order_gold_modalities_by_priority(self, candidates: list[ModalityId]) -> list[ModalityId]:

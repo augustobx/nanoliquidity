@@ -59,8 +59,6 @@ class AccountingService:
 
     def update_open_excursions(self, quotes_by_symbol: dict[str, QuoteTick], gw: Any) -> None:
         """Actualiza MFE y MAE para posiciones abiertas con cotizaciones frescas."""
-        from .config import utc_iso_now
-
         open_rows = self.db.query_all("SELECT * FROM positions WHERE status='OPEN'")
         if not open_rows:
             return
@@ -89,7 +87,7 @@ class AccountingService:
                     SET mfe_usd=?, mae_usd=?, mfe_r=?, mae_r=?, excursion_samples=?, excursion_quality=?, updated_utc=?
                     WHERE position_id=?
                     """,
-                    (round(mfe_usd, 4), round(mae_usd, 4), mfe_r, mae_r, samples, quality, utc_iso_now(), int(row["position_id"])),
+                    (round(mfe_usd, 4), round(mae_usd, 4), mfe_r, mae_r, samples, quality, self.db.clock.iso_now(), int(row["position_id"])),
                 )
 
     @staticmethod

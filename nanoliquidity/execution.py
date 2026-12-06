@@ -11,6 +11,7 @@ from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from typing import Any
 
+from .clock import Clock, RealClock
 from .db import Database
 from .models import CloseReason, ModalityId, Side, SymbolSpec
 from .mt5_gateway import MT5Gateway, RETCODE_DESCRIPTIONS
@@ -185,11 +186,13 @@ class ExecutionManager:
         db: Database,
         cfg: dict[str, Any],
         budget_mgr: RiskBudgetManager,
+        clock: Clock | None = None,
     ) -> None:
         self.gw = gw
         self.db = db
         self.cfg = cfg
         self.budget_mgr = budget_mgr
+        self.clock: Clock = clock or db.clock
         self._pending_close_reasons: dict[int, str] = {}
 
     def _magic_for_modality(self, modality: str) -> int:
@@ -358,7 +361,7 @@ class ExecutionManager:
                         return p
             # Fallback por deal->position_id si difieren
             if deal_tk:
-                now_dt = datetime.now(tz=UTC)
+                now_dt = self.clock.now_dt()
                 deals = self.gw.history_deals_get(now_dt - timedelta(minutes=10), now_dt + timedelta(minutes=2), ticket=order_tk) or []
                 for d in deals:
                     if int(d.ticket) == deal_tk and int(d.position_id) > 0:
@@ -366,11 +369,11 @@ class ExecutionManager:
                             if int(p.identifier) == int(d.position_id) and int(p.magic) == magic:
                                 return p
             if attempt < 11:
-                time.sleep(0.15)
+                self.clock.sleep(0.15)
         return None
 
     def _check_immediate_close(self, magic: int, order_tk: int, deal_tk: int) -> tuple[bool, int | None]:
-        now_dt = datetime.now(tz=UTC)
+        now_dt = self.clock.now_dt()
         deals = self.gw.history_deals_get(now_dt - timedelta(minutes=15), now_dt + timedelta(minutes=2)) or []
         pos_id = None
         for d in deals:
@@ -415,7 +418,7 @@ class ExecutionManager:
                     entry_reason=entry_reason,
                     setup_id=setup_id,
                     context_snapshot=context_snapshot,
-                    now_utc=int(datetime.now(tz=UTC).timestamp()),
+                    now_utc=int(self.clock.now_utc()),
                 )
                 return pid
         # Si no abrió en el broker, liberar reserva
@@ -578,7 +581,7 @@ class ExecutionManager:
                     entry_reason,
                     setup_id,
                     json.dumps(context_snapshot, ensure_ascii=False, default=str),
-                    utc_iso_now(),
+                    self.clock.iso_now(),
                 ),
             )
             conn.execute(
@@ -621,7 +624,7 @@ class ExecutionManager:
             quote = self.gw.get_tick(spec.symbol, spec.broker_symbol)
             if quote is None or quote.bid <= 0 or quote.ask <= quote.bid:
                 last_err = "Sin cotización válida para cerrar"
-                time.sleep(0.25)
+                self.clock.sleep(0.25)
                 continue
             price = quote.bid if close_type == 1 else quote.ask
             req = {
@@ -645,10 +648,10 @@ class ExecutionManager:
                     if not any(int(p.identifier) == position_id for p in cur_rows):
                         self.reconcile_with_mt5(now_utc)
                         return True, f"Posición {position_id} cerrada y verificada ({reason.value})"
-                    time.sleep(0.2)
+                    self.clock.sleep(0.2)
             rc = getattr(res, "retcode", None) if res is not None else None
             last_err = f"Intento {attempt + 1}/{max_retries} fallido (retcode={rc}, err={self.gw.last_error()})"
-            time.sleep(0.3)
+            self.clock.sleep(0.3)
 
         self.db.log_audit(
             "CRITICAL",
@@ -829,13 +832,13 @@ class ExecutionManager:
                             net,
                             close_reason,
                             duration,
-                            utc_iso_now(),
+                            self.clock.iso_now(),
                             pid,
                         ),
                     )
                     conn.execute(
                         "UPDATE risk_reservations SET status='RELEASED', released_utc=? WHERE position_id=? AND status IN ('PENDING','ACTIVE')",
-                        (utc_iso_now(), pid),
+                        (self.clock.iso_now(), pid),
                     )
                 self.db.log_audit(
                     "INFO",
@@ -881,8 +884,6 @@ class ExecutionManager:
         req: dict[str, Any],
         resp: dict[str, Any],
     ) -> None:
-        from .config import utc_iso_now
-
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
@@ -895,7 +896,7 @@ class ExecutionManager:
                 """,
                 (
                     attempt_id,
-                    utc_iso_now(),
+                    self.clock.iso_now(),
                     setup_id,
                     modality,
                     magic,

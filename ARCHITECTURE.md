@@ -43,12 +43,24 @@ Esto alinea exactamente la medianoche `00:00` del servidor MT5 con el rollover b
 | `nanoliquidity/calendar_service.py` | Calendario económico real (Faireconomy JSON + adaptador MQL5 opcional) y verificación de cobertura |
 | `nanoliquidity/execution.py` | Envío idempotente, `order_check`, reconciliación de fills/respuestas inciertas, cierres correctivos y cierre semanal |
 | `nanoliquidity/accounting.py` | Contabilidad exclusiva NanoLiquidity, MFE/MAE, métricas matemáticas y comparativas |
-| `nanoliquidity/engine.py` | Loop principal autónomo y bloqueo de instancia única |
+| `nanoliquidity/clock.py` | Abstracción de reloj (`RealClock` / `VirtualClock`) inyectada en motor, riesgo, estrategias y DB |
+| `nanoliquidity/history_downloader.py` | Descarga incremental MT5 (`H1`/`M15`/`M5`/`M1` + ticks Bid/Ask + calendario USD) en Parquet + `manifest.sqlite3` |
+| `nanoliquidity/virtual_broker.py` | Broker Virtual compatible con `MT5Gateway` (ticks reales, gaps, slippage, latencia, swaps rollover y ambigüedad OHLC) |
+| `nanoliquidity/parity.py` | Grabador de trazas Demo (`ParityRecorder`) y auditor determinista de paridad (`verify_trace_parity`) |
+| `nanoliquidity/backtest.py` | Orquestador de backtesting con motor único (`NanoLiquidityEngine`), checkpoints pausa/reanudación, informes y replay gráfico |
+| `nanoliquidity/engine.py` | Loop principal autónomo (compartido entre `MONITOR_ONLY`, `DEMO_ORDERS` y `BACKTEST`) |
 | `nanoliquidity/exports.py` | Generación de CSV, JSON y ZIP de diagnóstico libre de credenciales |
-| `nanoliquidity/dashboard_api.py` | FastAPI + WebSocket `/ws/live` + autenticación PBKDF2 + CSRF + SPA estática |
+| `nanoliquidity/dashboard_api.py` | FastAPI + WebSocket `/ws/live` + endpoints `/api/backtest/*` + PBKDF2 + CSRF + SPA estática |
 | `mql5/NanoLiquidityCalendarExporter.mq5` | Adaptador opcional MQL5 para exportar calendario nativo y sesiones reales `SymbolInfoSessionTrade` |
 
-## 4. Puertos y Magic Numbers (Sin Conflictos)
+## 4. Arquitectura de Backtesting con Motor Único
+
+- **Prohibición estructural de motores paralelos**: El modo `BACKTEST` instancia exactamente `NanoLiquidityEngine` con las mismas clases `LiquidityHunterEngine`, `NasdaqORBEngine`, `RiskBudgetManager`, `ExecutionManager`, `EconomicCalendarService` y `AccountingService`. Solo se intercambian adaptadores: `VirtualClock`, `VirtualBrokerGateway` y SQLite aislado por corrida (`data/backtests/<run_id>/run.sqlite3`).
+- **Bloqueo de seguridad**: `NanoLiquidityEngine.__init__` lanza `RuntimeError` si `operational_mode == "BACKTEST"` se intenta sobre `RealMT5Gateway` o `RealClock`.
+- **Calentamiento sin órdenes**: Durante `[warmup_start_utc, start_utc)` el motor ejecuta en `MONITOR_ONLY` construyendo sesiones, PDH/PDL, pivotes H1/M5 y rangos; al cruzar `start_utc` cambia a `BACKTEST` habilitando la ejecución virtual con `demo_orders_authorized=False` (solo activado vía virtual adapter).
+- **Almacén Parquet**: `data/history/` separa particiones mensuales `bars/<SYM>/<TF>/<YYYY-MM>.parquet`, `ticks/<SYM>/<YYYY-MM>.parquet`, `calendar/<YYYY-MM>.parquet`, `specs/<SYM>.json` y el manifiesto `manifest.sqlite3`.
+
+## 5. Puertos y Magic Numbers (Sin Conflictos)
 
 - Puerto del Dashboard: **`127.0.0.1:8771`** (exclusivo; `NanoMachineGun` usa 8765/8768).
 - Magic Numbers:

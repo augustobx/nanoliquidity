@@ -8,6 +8,8 @@ import hmac
 import json
 import os
 import secrets
+import threading
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,15 +20,25 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .accounting import AccountingService
+from .backtest import (
+    BacktestRunConfig,
+    BacktestRunner,
+    BacktestStore,
+    export_backtest_data,
+    get_backtest_trade_chart,
+    load_backtest_report,
+)
 from .calendar_service import EconomicCalendarService
 from .config import apply_config_patch, config_public_view, load_config, save_config_atomic, utc_iso_now
 from .db import Database
 from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS
 from .exports import ExportService
+from .history_downloader import HistoricalDownloader, HistoryWarehouse
 from .models import CloseReason, ModalityId
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
+from .parity import compute_code_manifest
 from .risk import RiskBudgetManager
-from .time_utils import TZ_ARG, UTC
+from .time_utils import TZ_ARG, UTC, arg_date_bounds
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -67,6 +79,34 @@ class ConfirmActionBody(BaseModel):
 class ClosePositionBody(BaseModel):
     position_id: int
     confirm_text: str
+
+
+class HistoryDownloadBody(BaseModel):
+    include_ticks: bool = True
+    include_calendar: bool = True
+
+
+class BacktestStartBody(BaseModel):
+    period_preset: str = "max_high_fidelity"  # max_high_fidelity | max_m1 | custom
+    from_date: str = ""
+    to_date: str = ""
+    warmup_days: int = 14
+    modalities: list[str] = [
+        ModalityId.GOLD_LIQUIDITY_TREND.value,
+        ModalityId.GOLD_LIQUIDITY_FREE.value,
+        ModalityId.NASDAQ_OPENING_RANGE.value,
+    ]
+    initial_capital_usd: float = 10000.0
+    risk_per_trade_usd: float = 25.0
+    daily_budget_usd: float = 100.0
+    daily_target_usd: float = 100.0
+    min_rr: float = 4.0
+    latency_ms: int = 0
+    extra_slippage_ticks: int = 0
+    use_ticks_if_available: bool = True
+    apply_news_filter: bool = True
+    note: str = ""
+    sync: bool = False
 
 
 def create_app(
@@ -642,6 +682,257 @@ def create_app(
             data = exports.export_diagnostic_zip(preset, from_date, to_date)
             return Response(data, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=nanoliquidity_diagnostico_{ts_tag}.zip"})
         raise HTTPException(status_code=404, detail="Formato de exportación no encontrado")
+
+    # =========================================================================
+    # BACKTESTING CON MOTOR ÚNICO Y ALMACÉN HISTÓRICO PARQUET
+    # =========================================================================
+    warehouse = HistoryWarehouse(cfg_file.parent / "data" / "history")
+    bt_store = BacktestStore(cfg_file.parent / "data" / "backtests")
+    bt_runner = BacktestRunner(cfg_file, warehouse, bt_store, root_dir=ROOT_DIR)
+    dl_lock = threading.Lock()
+    dl_state: dict[str, Any] = {
+        "running": False,
+        "cancel_requested": False,
+        "stage": "INACTIVO",
+        "detail": "",
+        "error": "",
+        "started_utc": None,
+        "finished_utc": None,
+    }
+    bt_threads: dict[str, threading.Thread] = {}
+
+    def _format_cov(cov_obj: Any) -> dict[str, Any]:
+        d = asdict(cov_obj)
+        for it in d.get("items", []):
+            it["earliest_arg"] = (
+                datetime.fromtimestamp(int(it["earliest_utc"]), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M ART")
+                if it.get("earliest_utc")
+                else "—"
+            )
+            it["latest_arg"] = (
+                datetime.fromtimestamp(int(it["latest_utc"]), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M ART")
+                if it.get("latest_utc")
+                else "—"
+            )
+        return d
+
+    @app.get("/api/backtest/coverage")
+    def api_backtest_coverage(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        cov = warehouse.rebuild_coverage_and_integrity()
+        return {
+            "coverage": _format_cov(cov),
+            "download_state": dict(dl_state),
+            "code_manifest": compute_code_manifest(ROOT_DIR),
+        }
+
+    @app.post("/api/backtest/history/download")
+    def api_backtest_download_history(
+        body: HistoryDownloadBody,
+        _sess: dict[str, Any] = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        with dl_lock:
+            if dl_state["running"]:
+                raise HTTPException(status_code=409, detail="Ya hay una descarga histórica en ejecución")
+            dl_state.update(
+                {
+                    "running": True,
+                    "cancel_requested": False,
+                    "stage": "INICIANDO",
+                    "detail": "Conectando con MT5 e inspeccionando historial...",
+                    "error": "",
+                    "started_utc": utc_iso_now(),
+                    "finished_utc": None,
+                }
+            )
+
+        def _worker() -> None:
+            try:
+                gw: MT5Gateway = app.state.gw_factory() if app.state.gw_factory else RealMT5Gateway()
+                dl = HistoricalDownloader(warehouse, get_cfg(), gw=gw)
+
+                def _pcb(info: dict[str, Any]) -> None:
+                    with dl_lock:
+                        dl_state["stage"] = str(info.get("stage", "DESCARGANDO"))
+                        dl_state["detail"] = f"{info.get('symbol', '')} {info.get('kind', '')} ({info.get('rows', 0)} filas)"
+
+                dl.download_all(
+                    include_ticks=body.include_ticks,
+                    include_calendar=body.include_calendar,
+                    progress_cb=_pcb,
+                    cancel_check=lambda: bool(dl_state["cancel_requested"]),
+                )
+                with dl_lock:
+                    dl_state["stage"] = "CANCELADO" if dl_state["cancel_requested"] else "COMPLETADO"
+            except Exception as exc:
+                with dl_lock:
+                    dl_state["stage"] = "ERROR"
+                    dl_state["error"] = str(exc)
+            finally:
+                with dl_lock:
+                    dl_state["running"] = False
+                    dl_state["finished_utc"] = utc_iso_now()
+
+        threading.Thread(target=_worker, daemon=True, name="nl-history-dl").start()
+        return {"started": True}
+
+    @app.post("/api/backtest/history/cancel")
+    def api_backtest_cancel_history(_sess: dict[str, Any] = Depends(require_csrf)) -> dict[str, Any]:
+        with dl_lock:
+            dl_state["cancel_requested"] = True
+        return {"cancel_requested": True}
+
+    @app.get("/api/backtest/runs")
+    def api_backtest_runs(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        runs = bt_store.list_runs(limit=50)
+        return {"runs": runs}
+
+    def _resolve_bt_window(body: BacktestStartBody, cov: Any) -> tuple[int, int]:
+        from datetime import date as _date
+
+        if body.period_preset == "max_high_fidelity":
+            w = cov.joint_high_fidelity_period
+            if not w.get("available"):
+                raise HTTPException(status_code=400, detail=f"Sin período conjunto de alta fidelidad disponible: {w.get('reason')}")
+            return int(w["start_utc"]), int(w["end_utc"])
+        if body.period_preset == "max_m1":
+            w = cov.joint_m1_bar_period
+            if not w.get("available"):
+                raise HTTPException(status_code=400, detail=f"Sin período conjunto M1 disponible: {w.get('reason')}")
+            return int(w["start_utc"]), int(w["end_utc"])
+        if body.period_preset == "custom":
+            try:
+                d_from = _date.fromisoformat(body.from_date)
+                d_to = _date.fromisoformat(body.to_date)
+            except Exception:
+                raise HTTPException(status_code=400, detail="Fechas personalizadas inválidas (formato YYYY-MM-DD)")
+            s_u, _ = arg_date_bounds(d_from)
+            _, e_u = arg_date_bounds(d_to)
+            return s_u, e_u - 1
+        raise HTTPException(status_code=400, detail="period_preset inválido")
+
+    @app.post("/api/backtest/runs/start")
+    def api_backtest_start(
+        body: BacktestStartBody,
+        _sess: dict[str, Any] = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        cov = warehouse.rebuild_coverage_and_integrity()
+        start_u, end_u = _resolve_bt_window(body, cov)
+        c_live = get_cfg()
+        bt_cfg = BacktestRunConfig(
+            start_utc=start_u,
+            end_utc=end_u,
+            warmup_days=int(body.warmup_days),
+            modalities=list(body.modalities),
+            initial_capital_usd=float(body.initial_capital_usd),
+            risk_per_trade_usd=float(body.risk_per_trade_usd),
+            daily_budget_usd=float(body.daily_budget_usd),
+            daily_target_usd=float(body.daily_target_usd),
+            min_rr=float(body.min_rr),
+            latency_ms=int(body.latency_ms),
+            extra_slippage_ticks=int(body.extra_slippage_ticks),
+            commission_round_trip_per_lot=dict(c_live["execution"]["commission_round_trip_per_lot"]),
+            use_ticks_if_available=bool(body.use_ticks_if_available),
+            apply_news_filter=bool(body.apply_news_filter),
+            note=body.note.strip(),
+        )
+        try:
+            bt_cfg.validate()
+            warmup_start, *_rest, cov_snap = bt_runner.load_historical_inputs(bt_cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        code_manifest = compute_code_manifest(ROOT_DIR)
+        run_id = bt_store.create_run(bt_cfg, code_manifest, cov_snap, warmup_start)
+
+        if body.sync:
+            res = bt_runner.run(bt_cfg, run_id=run_id)
+            return {"run_id": run_id, "status": res["status"]}
+
+        def _bg() -> None:
+            try:
+                bt_runner.run(bt_cfg, run_id=run_id)
+            except Exception:
+                pass
+
+        th = threading.Thread(target=_bg, daemon=True, name=f"nl-bt-{run_id}")
+        bt_threads[run_id] = th
+        th.start()
+        return {"run_id": run_id, "status": "QUEUED"}
+
+    @app.post("/api/backtest/runs/{run_id}/pause")
+    def api_backtest_pause(run_id: str, _sess: dict[str, Any] = Depends(require_csrf)) -> dict[str, Any]:
+        row = bt_store.get_run(run_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        bt_store.request_pause(run_id)
+        return {"run_id": run_id, "pause_requested": True}
+
+    @app.post("/api/backtest/runs/{run_id}/resume")
+    def api_backtest_resume(run_id: str, _sess: dict[str, Any] = Depends(require_csrf)) -> dict[str, Any]:
+        row = bt_store.get_run(run_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        if row["status"] != "PAUSED":
+            raise HTTPException(status_code=409, detail=f"La corrida está en estado {row['status']}; solo se reanuda desde PAUSED")
+        raw_cfg = row.get("config") or {}
+        bt_cfg = BacktestRunConfig(**raw_cfg)
+
+        def _bg_resume() -> None:
+            try:
+                bt_runner.run(bt_cfg, run_id=run_id, resume=True)
+            except Exception:
+                pass
+
+        th = threading.Thread(target=_bg_resume, daemon=True, name=f"nl-bt-res-{run_id}")
+        bt_threads[run_id] = th
+        th.start()
+        return {"run_id": run_id, "resuming": True}
+
+    @app.post("/api/backtest/runs/{run_id}/cancel")
+    def api_backtest_cancel(run_id: str, _sess: dict[str, Any] = Depends(require_csrf)) -> dict[str, Any]:
+        row = bt_store.get_run(run_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        if row["status"] in ("PAUSED", "QUEUED"):
+            bt_store.update_run(run_id, status="CANCELLED", phase="CANCELADO", cancel_requested=1, finished_utc=utc_iso_now())
+        else:
+            bt_store.request_cancel(run_id)
+        return {"run_id": run_id, "cancel_requested": True}
+
+    @app.get("/api/backtest/runs/{run_id}")
+    def api_backtest_detail(run_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        try:
+            return load_backtest_report(bt_store, run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/chart/{position_id}")
+    def api_backtest_trade_chart(
+        run_id: str,
+        position_id: int,
+        timeframe: str = Query("M5"),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            return get_backtest_trade_chart(warehouse, bt_store, run_id, position_id, timeframe)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/export/{kind}")
+    def api_backtest_export(
+        run_id: str,
+        kind: str,
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> Response:
+        try:
+            fn, media, raw = export_backtest_data(bt_store, run_id, kind)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return Response(raw, media_type=media, headers={"Content-Disposition": f"attachment; filename={fn}"})
 
     return app
 

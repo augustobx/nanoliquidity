@@ -23,10 +23,26 @@
 | Backend FastAPI, WebSocket `/ws/live`, Auth PBKDF2 + CSRF, exportaciones CSV/JSON/ZIP (§15) | `dashboard_api.py`, `exports.py`, `auth_cli.py` | `IMPLEMENTED_AND_TESTED` |
 | Frontend visual en navegador real Chrome (capturas y recorrido UI completo) (§15, §18, §20.16) | `static/index.html`, `static/css/*`, `static/js/*` | `BLOCKED` *(Chrome `DevToolsActivePort` no habilitado en el equipo; endpoints HTTP/WS y assets estáticos verificados vía `TestClient`)* |
 | Scripts PowerShell de instalación, arranque, parada y diagnóstico (§19) | `instalar.ps1`, `iniciar.ps1`, `detener.ps1`, `diagnostico.ps1` | `IMPLEMENTED_NOT_VERIFIED` *(escritos según sintaxis PS 5.1; `instalar.ps1` crea `.venv`, verificación ejecutada con Python del sistema)* |
+| Backtesting con Motor Único: reloj y adaptadores (`BACKTEST`) | `clock.py`, `virtual_broker.py`, `engine.py`, `backtest.py` (instancia exactamente `NanoLiquidityEngine` y prohíbe `RealMT5Gateway` en `BACKTEST`) | `IMPLEMENTED_AND_TESTED` |
+| Descarga histórica máxima MT5 + Calendario en Parquet | `history_downloader.py` + descarga real ejecutada (`XAUUSD` y `NAS100`: `H1/M15/M5` 2014–2026, `M1` 2024–2026, `59.15M` ticks reales Ago–Dic 2026, `75,594` eventos USD 2014–2026) | `IMPLEMENTED_AND_TESTED` |
+| Auditoría de paridad estratégica Demo vs Backtest | `parity.py` (`ParityRecorder`, `verify_trace_parity`, hashes SHA-256) | `IMPLEMENTED_AND_TESTED` *(0 discrepancias en señales, transiciones y solicitudes en traza reproducida)* |
+| Dashboard Backtesting (cobertura, launcher, progreso real, pausa/reanudar, curvas y chart replay) | `dashboard_api.py` (`/api/backtest/*`), `static/js/app.js`, `static/js/charts.js` | `IMPLEMENTED_AND_TESTED` *(API + Replay + Exportaciones probados con `TestClient`)* |
 
-## 2. Verificación de Seguridad
+## 2. Resultado Real del Primer Backtest Verificable (`bt_high_fidelity_v1_0`)
+
+Ejecutado sobre la ventana conjunta de máxima fidelidad disponible con barras `H1/M15/M5/M1`, `59,152,942` ticks reales Bid/Ask de Pepperstone-Demo y `2,373` eventos reales del calendario USD (14 días previos de calentamiento):
+
+- **Período activo**: `2026-08-28 10:21:26 ART` → `2026-12-04 18:54:59 ART` (`98.36` días calendario, **`85` días operativos válidos**, **`0` días excluidos por datos insuficientes**, `110,284` eventos M1 procesados en `737.4s`, `149.6 ev/s`).
+- **Capital inicial / final**: `USD 10,000.00` → **`USD 9,593.34`** (`-406.66 USD`, **`-4.07%`**).
+- **Operaciones ejecutadas**: `17` cerradas (`17/17` **`VERIFIED`** por ticks reales, `0` `UNVERIFIABLE`, `0` discontinuidades): **`0` ganadoras, `17` perdedoras** (`Win Rate: 0.0%`, `Profit Factor: 0.0`, `Expectancy: -23.92 USD`, `RR efectivo: -1.04R`, `-17.685R`, costos `USD 0.51`).
+- **Por modalidad / activo**: `V1 Gold Trend` (`1 op`, `-21.85 USD`), `V2 Gold Free` (`2 ops`, `-42.53 USD`), `V3 NAS100 ORB` (`14 ops`, `-342.28 USD`).
+- **Por jornadas**: `0` positivas, `12` negativas, **`73` días válidos sin operaciones**, promedio neto diario (incluyendo los 73 días en cero): **`-4.78 USD/día`**. Drawdown máximo: `USD 447.56` (`4.46%`).
+- **Diagnóstico técnico de señales**: De `72` evaluaciones totales (`19` señales aprobadas durante la simulación, `17` ejecutadas en período activo tras calentamiento), `53` rechazos correspondieron a reglas vigentes (`RR < 4.00R` hacia liquidez más cercana, ausencia de nivel objetivo verificable en ORB, `10` bloqueos de `V1` por sesgo `H1` y `5` bloqueos reales por noticias USD de alto impacto). Incluso una operación (`#10017`, `NAS100 SELL`) alcanzó **`+9.33R` de MFE** rumbo a un objetivo a `10.94R` antes de revertir al SL, evidenciando empíricamente el impacto de exigir `RR >= 4.0R` sin TP parcial ni break-even en el rango analizado. **Las reglas estratégicas se mantuvieron intactas según especificación.**
+
+## 3. Verificación de Seguridad
 
 - No existen credenciales, tokens ni contraseñas hardcodeadas en el repositorio ni en `config.json`.
 - El envío de órdenes a cuentas reales está estructuralmente bloqueado (`trade_mode != 0` rechazado en `validate_account` y `validate_config`).
+- El modo `BACKTEST` está bloqueado contra `RealMT5Gateway` y `RealClock`.
 - `operational_mode` permanece en `MONITOR_ONLY` y `DEMO_ORDERS` requiere explícitamente el flag `--enable-demo-orders`.
 - El paquete ZIP de diagnóstico excluye `auth_users` y `auth_sessions` (verificado por prueba automatizada).

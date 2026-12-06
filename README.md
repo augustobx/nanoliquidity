@@ -11,6 +11,7 @@ Sistema autónomo de trading algorítmico determinista basado en acción del pre
 - **Regla fundamental de 4R netos**: siempre identifica primero la liquidez objetivo real más cercana y valida posteriormente `RR neto >= 4.0` tras spread, comisiones ida y vuelta, reserva de slippage y swap previsible.
 - **Gestión de riesgo estricta**: máximo USD 25 por operación, presupuesto diario global USD 100 (corte 00:00 `America/Argentina/Buenos_Aires`), máximo 3 posiciones simultáneas (1 por modalidad, exposición máx. USD 75), reserva atómica en SQLite WAL, sin martingala, sin break-even automático, sin trailing stop ni cierres parciales.
 - **Seguridad operativa**: modo predeterminado `MONITOR_ONLY` (observación sin envío de órdenes). Solo habilita órdenes DEMO tras autorización explícita (`--enable-demo-orders`), únicamente en cuentas DEMO Pepperstone USD en modo Hedge.
+- **Backtesting con Motor Único (`BACKTEST`)**: ejecuta exactamente el mismo `NanoLiquidityEngine` sobre `VirtualClock`, `VirtualBrokerGateway` tick-a-tick y almacén Parquet (`data/history/`), con descargador automático incremental desde MT5, calendario histórico USD, checkpoints pausa/reanudación, auditoría determinista de paridad Demo vs Backtest y sección integrada en el dashboard.
 - **Dashboard profesional independiente**: FastAPI + WebSocket + Lightweight Charts + diseño oficial NanoLabs (Login espacial Canvas 2D y Theme 2 en tema claro con letras negras y selector de 7 paletas) en `http://127.0.0.1:8771`.
 
 ## Instalación rápida (Windows PowerShell)

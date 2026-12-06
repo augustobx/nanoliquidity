@@ -7,16 +7,20 @@ __pycache__/
 .pytest_cache/
 .pytest_tmp/
 
-# Base de datos local, locks y logs operativos
+# Base de datos local, locks, almacen Parquet, backtests y logs operativos
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
 *.db
 *.lock
 *.log
+*.parquet
+*.pkl
 logs/
 data/*.sqlite3*
 data/*.json
+data/history/
+data/backtests/
 
 # Credenciales y configuracion local sensible
 local_auth.json

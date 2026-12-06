@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from .clock import Clock, RealClock
 from .db import Database
 from .time_utils import TZ_ARG, TZ_NY, UTC
 
@@ -94,9 +95,16 @@ def infer_weekly_coverage_from_events(events: list[dict[str, Any]]) -> tuple[int
 class EconomicCalendarService:
     """Gestiona sincronización, persistencia, cobertura y bloqueo por noticias USD de alto impacto."""
 
-    def __init__(self, db: Database, cfg: dict[str, Any]) -> None:
+    def __init__(self, db: Database, cfg: dict[str, Any], clock: Clock | None = None) -> None:
         self.db = db
         self.cfg = cfg
+        self.clock: Clock = clock or db.clock
+        self._events_cache: list[dict[str, Any]] | None = None
+        self._health_cache: dict[str, Any] | None = None
+
+    def invalidate_cache(self) -> None:
+        self._events_cache = None
+        self._health_cache = None
 
     def _detect_mql5_calendar_path(self) -> Path | None:
         configured = str(self.cfg["news"].get("mql5_calendar_file") or "").strip()
@@ -114,8 +122,11 @@ class EconomicCalendarService:
         return None
 
     def refresh(self, now_utc: int | None = None, http_client: httpx.Client | None = None) -> CalendarHealth:
-        """Actualiza el calendario económico desde fuente real (MQL5 local o Faireconomy/ForexFactory JSON)."""
-        now_ts = int(now_utc if now_utc is not None else datetime.now(tz=UTC).timestamp())
+        """Actualiza el calendario económico desde fuente real (o respeta datos precargados en reloj virtual)."""
+        now_ts = int(now_utc if now_utc is not None else self.clock.now_utc())
+        if self.clock.is_virtual:
+            # En modo reloj virtual (backtest/replay) no se realizan llamadas HTTP externas
+            return self.get_health(now_ts)
         now_iso = datetime.fromtimestamp(now_ts, tz=UTC).isoformat()
         news_cfg = self.cfg["news"]
         before_m = int(news_cfg["block_before_minutes"])
@@ -170,6 +181,7 @@ class EconomicCalendarService:
                 if close_client:
                     client.close()
 
+        self.invalidate_cache()
         if events and cov_start is not None and cov_end is not None:
             with self.db.transaction(immediate=True) as conn:
                 for ev in events:
@@ -249,7 +261,7 @@ class EconomicCalendarService:
         )
 
     def get_health(self, now_utc: int | None = None) -> CalendarHealth:
-        now_ts = int(now_utc if now_utc is not None else datetime.now(tz=UTC).timestamp())
+        now_ts = int(now_utc if now_utc is not None else self.clock.now_utc())
         row = self.db.query_one("SELECT * FROM news_health WHERE id=1")
         if row is None:
             return CalendarHealth(
@@ -292,26 +304,26 @@ class EconomicCalendarService:
             detail=detail,
         )
 
+    def _load_relevant_events_cached(self) -> list[dict[str, Any]]:
+        if not self._events_cache:
+            currencies = {c.upper() for c in self.cfg["news"]["currencies"]}
+            impacts = {i.title() for i in self.cfg["news"]["impacts"]}
+            rows = self.db.query_all("SELECT * FROM news_events ORDER BY event_utc ASC")
+            parsed = [
+                self._format_event(r)
+                for r in rows
+                if str(r["currency"]).upper() in currencies and str(r["impact"]).title() in impacts
+            ]
+            if parsed:
+                self._events_cache = parsed
+            return parsed
+        return self._events_cache
+
     def evaluate_block(self, now_utc: int) -> NewsBlockResult:
         """Evalúa si las nuevas entradas deben bloquearse por noticias USD de alto impacto o salud del calendario."""
         health = self.get_health(now_utc)
-        currencies = tuple(c.upper() for c in self.cfg["news"]["currencies"])
-        impacts = tuple(i.title() for i in self.cfg["news"]["impacts"])
-
-        upcoming_rows = self.db.query_all(
-            """
-            SELECT * FROM news_events
-            WHERE block_end_utc >= ?
-            ORDER BY event_utc ASC
-            LIMIT 40
-            """,
-            (now_utc - 3600,),
-        )
-        relevant_upcoming = [
-            self._format_event(r)
-            for r in upcoming_rows
-            if str(r["currency"]).upper() in currencies and str(r["impact"]).title() in impacts
-        ]
+        all_rel = self._load_relevant_events_cached()
+        relevant_upcoming = [ev for ev in all_rel if int(ev["block_end_utc"]) >= now_utc - 3600][:15]
 
         if health.status != "OK":
             return NewsBlockResult(

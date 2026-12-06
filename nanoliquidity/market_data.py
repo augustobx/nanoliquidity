@@ -29,7 +29,17 @@ class SymbolFeedSnapshot:
 
 def filter_closed_bars(bars: list[Bar], now_utc: float) -> list[Bar]:
     """Filtra estrictamente velas cuyo cierre ya ocurrió (close_time <= now_utc)."""
-    return [b for b in bars if b.close_time <= int(now_utc)]
+    if not bars:
+        return []
+    now_i = int(now_utc)
+    if bars[-1].close_time <= now_i and bars[0].close_time <= now_i:
+        return bars
+    cut = len(bars)
+    while cut > 0 and bars[cut - 1].close_time > now_i:
+        cut -= 1
+    if cut > 0 and all(bars[i].close_time <= now_i for i in range(max(0, cut - 3), cut)):
+        return bars[:cut]
+    return [b for b in bars if b.close_time <= now_i]
 
 
 def detect_bar_gaps(bars: list[Bar], timeframe: str, lookback_bars: int = 24) -> list[str]:
@@ -135,7 +145,11 @@ class MarketDataService:
                 closed_bars[tf] = []
                 data_gaps[tf] = [f"Sin historial {tf} disponible"]
                 continue
-            raw_sorted = sorted(raw, key=lambda b: b.open_time)
+            raw_sorted = (
+                raw
+                if (len(raw) < 2 or all(raw[i].open_time <= raw[i + 1].open_time for i in range(len(raw) - 1)))
+                else sorted(raw, key=lambda b: b.open_time)
+            )
             all_bars[tf] = raw_sorted
             closed = filter_closed_bars(raw_sorted, now_utc)
             closed_bars[tf] = closed

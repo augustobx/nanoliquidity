@@ -1,0 +1,932 @@
+"""Descargador incremental del máximo historial MT5 (velas, ticks, specs) y calendario económico en Parquet."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .calendar_service import parse_calendar_events_faireconomy
+from .models import SymbolSpec
+from .mt5_gateway import MT5Gateway, RealMT5Gateway
+from .time_utils import TIMEFRAME_SECONDS, TZ_NY, UTC, mt5_server_msc_to_utc_msc, mt5_server_ts_to_utc, utc_to_mt5_server_dt
+
+
+BAR_CHUNK_DAYS: dict[str, int] = {
+    "H1": 180,
+    "M15": 60,
+    "M5": 14,
+    "M1": 5,
+}
+
+EARLIEST_SEARCH_UTC = int(datetime(2014, 1, 1, tzinfo=UTC).timestamp())
+
+
+@dataclass
+class CoverageReport:
+    generated_utc: str
+    items: list[dict[str, Any]]
+    gaps: list[dict[str, Any]]
+    specs: dict[str, Any]
+    joint_high_fidelity_period: dict[str, Any]
+    joint_m1_bar_period: dict[str, Any]
+
+
+class HistoryWarehouse:
+    """Almacén histórico persistente en Parquet + manifiesto SQLite WAL."""
+
+    def __init__(self, history_dir: str | Path) -> None:
+        self.root = Path(history_dir)
+        self.bars_dir = self.root / "bars"
+        self.ticks_dir = self.root / "ticks"
+        self.cal_dir = self.root / "calendar"
+        self.specs_dir = self.root / "specs"
+        for d in (self.root, self.bars_dir, self.ticks_dir, self.cal_dir, self.specs_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = self.root / "manifest.sqlite3"
+        self._init_manifest()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.manifest_path), timeout=10.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_manifest(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS download_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    asset TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    chunk_start_utc INTEGER NOT NULL,
+                    chunk_end_utc INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    min_ts INTEGER,
+                    max_ts INTEGER,
+                    gap_count INTEGER NOT NULL DEFAULT 0,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    error_msg TEXT NOT NULL DEFAULT '',
+                    updated_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_chunks_asset_kind ON download_chunks(asset, kind, chunk_start_utc);
+
+                CREATE TABLE IF NOT EXISTS coverage_summary (
+                    asset TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    earliest_utc INTEGER,
+                    latest_utc INTEGER,
+                    total_rows INTEGER NOT NULL DEFAULT 0,
+                    total_chunks INTEGER NOT NULL DEFAULT 0,
+                    gap_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_utc TEXT NOT NULL,
+                    PRIMARY KEY (asset, kind)
+                );
+
+                CREATE TABLE IF NOT EXISTS integrity_gaps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    asset TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    gap_start_utc INTEGER NOT NULL,
+                    gap_end_utc INTEGER NOT NULL,
+                    duration_sec INTEGER NOT NULL,
+                    reason TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_gaps_ak ON integrity_gaps(asset, kind);
+
+                CREATE TABLE IF NOT EXISTS spec_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    captured_utc TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    costs_json TEXT NOT NULL
+                );
+                """
+            )
+
+    def get_chunk(self, chunk_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM download_chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
+            return dict(row) if row else None
+
+    def upsert_chunk(
+        self,
+        chunk_id: str,
+        asset: str,
+        kind: str,
+        start_utc: int,
+        end_utc: int,
+        status: str,
+        row_count: int,
+        min_ts: int | None,
+        max_ts: int | None,
+        gap_count: int,
+        file_path: str,
+        error_msg: str = "",
+    ) -> None:
+        now_iso = datetime.now(tz=UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO download_chunks(
+                    chunk_id, asset, kind, chunk_start_utc, chunk_end_utc, status,
+                    row_count, min_ts, max_ts, gap_count, file_path, error_msg, updated_utc
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (chunk_id, asset, kind, start_utc, end_utc, status, row_count, min_ts, max_ts, gap_count, file_path, error_msg, now_iso),
+            )
+
+    def save_spec_snapshot(self, symbol: str, spec: SymbolSpec, costs: dict[str, Any]) -> None:
+        now_iso = datetime.now(tz=UTC).isoformat()
+        spec_dict = {
+            "symbol": spec.symbol,
+            "broker_symbol": spec.broker_symbol,
+            "digits": spec.digits,
+            "point": spec.point,
+            "trade_tick_size": spec.trade_tick_size,
+            "trade_tick_value": spec.trade_tick_value,
+            "trade_tick_value_profit": spec.trade_tick_value_profit,
+            "trade_tick_value_loss": spec.trade_tick_value_loss,
+            "trade_contract_size": spec.trade_contract_size,
+            "volume_min": spec.volume_min,
+            "volume_max": spec.volume_max,
+            "volume_step": spec.volume_step,
+            "trade_stops_level": spec.trade_stops_level,
+            "trade_freeze_level": spec.trade_freeze_level,
+            "trade_mode": spec.trade_mode,
+            "filling_mode": spec.filling_mode,
+            "swap_long": spec.swap_long,
+            "swap_short": spec.swap_short,
+            "swap_mode": spec.swap_mode,
+            "currency_profit": spec.currency_profit,
+        }
+        (self.specs_dir / f"{symbol}.json").write_text(
+            json.dumps({"captured_utc": now_iso, "spec": spec_dict, "costs": costs, "historical_note": "Especificaciones actuales del broker usadas como aproximación para períodos históricos previos sin archivo histórico de contratos del broker."}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO spec_snapshots(symbol, captured_utc, spec_json, costs_json) VALUES(?, ?, ?, ?)",
+                (symbol, now_iso, json.dumps(spec_dict), json.dumps(costs)),
+            )
+
+    def rebuild_coverage_and_integrity(self) -> CoverageReport:
+        """Recalcula el manifiesto de cobertura e integridad sobre los Parquet persistidos en disco."""
+        now_iso = datetime.now(tz=UTC).isoformat()
+        items: list[dict[str, Any]] = []
+        all_gaps: list[dict[str, Any]] = []
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM integrity_gaps")
+            conn.execute("DELETE FROM coverage_summary")
+
+            # 1) Velas por símbolo y temporalidad
+            for sym in ("XAUUSD", "NAS100"):
+                for tf in ("H1", "M15", "M5", "M1"):
+                    folder = self.bars_dir / sym / tf
+                    files = sorted(folder.glob("*.parquet"))
+                    if not files:
+                        row = {
+                            "asset": sym,
+                            "kind": tf,
+                            "earliest_utc": None,
+                            "latest_utc": None,
+                            "total_rows": 0,
+                            "total_chunks": 0,
+                            "gap_count": 0,
+                            "status": "NO_DATA",
+                            "notes": "Sin archivos Parquet descargados",
+                        }
+                        items.append(row)
+                        conn.execute(
+                            "INSERT INTO coverage_summary VALUES(?, ?, NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
+                            (sym, tf, row["notes"], now_iso),
+                        )
+                        continue
+
+                    dfs = [pd.read_parquet(f, columns=["open_time", "close_time"]) for f in files]
+                    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["open_time"]).sort_values("open_time")
+                    earliest = int(df["open_time"].iloc[0])
+                    latest = int(df["close_time"].iloc[-1])
+                    total_rows = int(len(df))
+                    gaps = _detect_df_bar_gaps(df["open_time"].to_numpy(), TIMEFRAME_SECONDS[tf])
+                    for g0, g1, dur, rsn in gaps:
+                        all_gaps.append({"asset": sym, "kind": tf, "gap_start_utc": g0, "gap_end_utc": g1, "duration_sec": dur, "reason": rsn})
+                        conn.execute(
+                            "INSERT INTO integrity_gaps(asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason) VALUES(?, ?, ?, ?, ?, ?)",
+                            (sym, tf, g0, g1, dur, rsn),
+                        )
+
+                    status = "OK" if len(gaps) == 0 else "CON_HUECOS"
+                    notes = f"{len(files)} archivos mensuales Parquet; {len(gaps)} discontinuidades intradía detectadas"
+                    row = {
+                        "asset": sym,
+                        "kind": tf,
+                        "earliest_utc": earliest,
+                        "latest_utc": latest,
+                        "total_rows": total_rows,
+                        "total_chunks": len(files),
+                        "gap_count": len(gaps),
+                        "status": status,
+                        "notes": notes,
+                    }
+                    items.append(row)
+                    conn.execute(
+                        "INSERT INTO coverage_summary VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (sym, tf, earliest, latest, total_rows, len(files), len(gaps), status, notes, now_iso),
+                    )
+
+                # 2) Ticks Bid/Ask
+                tfolder = self.ticks_dir / sym
+                tfiles = sorted(tfolder.glob("*.parquet"))
+                if not tfiles:
+                    row = {
+                        "asset": sym,
+                        "kind": "TICKS",
+                        "earliest_utc": None,
+                        "latest_utc": None,
+                        "total_rows": 0,
+                        "total_chunks": 0,
+                        "gap_count": 0,
+                        "status": "NO_DATA",
+                        "notes": "Sin ticks históricos descargados",
+                    }
+                    items.append(row)
+                    conn.execute(
+                        "INSERT INTO coverage_summary VALUES(?, 'TICKS', NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
+                        (sym, row["notes"], now_iso),
+                    )
+                else:
+                    min_ms = None
+                    max_ms = None
+                    total_t = 0
+                    for tfp in tfiles:
+                        tdf = pd.read_parquet(tfp, columns=["time_msc"])
+                        if len(tdf) == 0:
+                            continue
+                        total_t += int(len(tdf))
+                        f_min = int(tdf["time_msc"].min())
+                        f_max = int(tdf["time_msc"].max())
+                        min_ms = f_min if min_ms is None else min(min_ms, f_min)
+                        max_ms = f_max if max_ms is None else max(max_ms, f_max)
+                    earliest = min_ms // 1000 if min_ms is not None else None
+                    latest = max_ms // 1000 if max_ms is not None else None
+                    notes = f"{len(tfiles)} archivos mensuales Parquet de ticks reales Bid/Ask"
+                    row = {
+                        "asset": sym,
+                        "kind": "TICKS",
+                        "earliest_utc": earliest,
+                        "latest_utc": latest,
+                        "total_rows": total_t,
+                        "total_chunks": len(tfiles),
+                        "gap_count": 0,
+                        "status": "OK" if total_t > 0 else "NO_DATA",
+                        "notes": notes,
+                    }
+                    items.append(row)
+                    conn.execute(
+                        "INSERT INTO coverage_summary VALUES(?, 'TICKS', ?, ?, ?, ?, 0, ?, ?, ?)",
+                        (sym, earliest, latest, total_t, len(tfiles), row["status"], notes, now_iso),
+                    )
+
+            # 3) Calendario económico histórico
+            cfiles = sorted(self.cal_dir.glob("*.parquet"))
+            if cfiles:
+                cdfs = [pd.read_parquet(f) for f in cfiles]
+                cdf = pd.concat(cdfs, ignore_index=True).drop_duplicates(subset=["event_id"]).sort_values("event_utc")
+                c_earliest = int(cdf["event_utc"].min())
+                c_latest = int(cdf["event_utc"].max())
+                # Extender cobertura al inicio del mes más antiguo / fin del mes más reciente descargado
+                c_start_month = _month_start_utc(c_earliest)
+                c_end_month = _month_end_utc(c_latest)
+                c_rows = int(len(cdf))
+                c_item = {
+                    "asset": "USD_CALENDAR",
+                    "kind": "CALENDAR",
+                    "earliest_utc": c_start_month,
+                    "latest_utc": c_end_month,
+                    "total_rows": c_rows,
+                    "total_chunks": len(cfiles),
+                    "gap_count": 0,
+                    "status": "OK",
+                    "notes": f"{c_rows} eventos reales en {len(cfiles)} archivos mensuales",
+                }
+                items.append(c_item)
+                conn.execute(
+                    "INSERT INTO coverage_summary VALUES('USD_CALENDAR', 'CALENDAR', ?, ?, ?, ?, 0, 'OK', ?, ?)",
+                    (c_start_month, c_end_month, c_rows, len(cfiles), c_item["notes"], now_iso),
+                )
+            else:
+                c_item = {
+                    "asset": "USD_CALENDAR",
+                    "kind": "CALENDAR",
+                    "earliest_utc": None,
+                    "latest_utc": None,
+                    "total_rows": 0,
+                    "total_chunks": 0,
+                    "gap_count": 0,
+                    "status": "NO_DATA",
+                    "notes": "Sin eventos históricos de calendario descargados",
+                }
+                items.append(c_item)
+                conn.execute(
+                    "INSERT INTO coverage_summary VALUES('USD_CALENDAR', 'CALENDAR', NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
+                    (c_item["notes"], now_iso),
+                )
+
+        specs: dict[str, Any] = {}
+        for sym in ("XAUUSD", "NAS100"):
+            sp = self.specs_dir / f"{sym}.json"
+            if sp.exists():
+                specs[sym] = json.loads(sp.read_text(encoding="utf-8"))
+
+        # Calcular período conjunto de alta fidelidad (velas + ticks + calendario)
+        joint_hf = _compute_joint_window(items, require_ticks=True)
+        joint_m1 = _compute_joint_window(items, require_ticks=False)
+
+        return CoverageReport(
+            generated_utc=now_iso,
+            items=items,
+            gaps=all_gaps[:200],
+            specs=specs,
+            joint_high_fidelity_period=joint_hf,
+            joint_m1_bar_period=joint_m1,
+        )
+
+    def load_bars_df(self, symbol: str, timeframe: str, start_utc: int | None = None, end_utc: int | None = None) -> pd.DataFrame:
+        folder = self.bars_dir / symbol / timeframe
+        files = sorted(folder.glob("*.parquet"))
+        if not files:
+            return pd.DataFrame(columns=["open_time", "close_time", "open", "high", "low", "close", "tick_volume", "spread"])
+        selected = _filter_monthly_files(files, start_utc, end_utc)
+        if not selected:
+            return pd.DataFrame(columns=["open_time", "close_time", "open", "high", "low", "close", "tick_volume", "spread"])
+        df = pd.concat([pd.read_parquet(f) for f in selected], ignore_index=True)
+        df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time")
+        if start_utc is not None:
+            df = df[df["open_time"] >= start_utc]
+        if end_utc is not None:
+            df = df[df["open_time"] <= end_utc]
+        return df.reset_index(drop=True)
+
+    def load_ticks_df(self, symbol: str, start_utc: int, end_utc: int, columns: list[str] | None = None) -> pd.DataFrame:
+        folder = self.ticks_dir / symbol
+        files = sorted(folder.glob("*.parquet"))
+        cols = columns or ["time_msc", "time_sec", "bid", "ask", "flags"]
+        if not files:
+            return pd.DataFrame(columns=cols)
+        selected = _filter_monthly_files(files, start_utc, end_utc)
+        if not selected:
+            return pd.DataFrame(columns=cols)
+        df = pd.concat([pd.read_parquet(f, columns=cols) for f in selected], ignore_index=True)
+        s_ms = int(start_utc) * 1000
+        e_ms = int(end_utc) * 1000
+        df = df[(df["time_msc"] >= s_ms) & (df["time_msc"] <= e_ms)]
+        if not df["time_msc"].is_monotonic_increasing:
+            df = df.sort_values("time_msc")
+        return df.reset_index(drop=True)
+
+    def load_calendar_events(self, start_utc: int | None = None, end_utc: int | None = None) -> list[dict[str, Any]]:
+        files = sorted(self.cal_dir.glob("*.parquet"))
+        if not files:
+            return []
+        selected = _filter_monthly_files(files, start_utc, end_utc)
+        if not selected:
+            return []
+        df = pd.concat([pd.read_parquet(f) for f in selected], ignore_index=True)
+        df = df.drop_duplicates(subset=["event_id"]).sort_values("event_utc")
+        if start_utc is not None:
+            df = df[df["event_utc"] >= start_utc - 86400]
+        if end_utc is not None:
+            df = df[df["event_utc"] <= end_utc + 86400]
+        return df.to_dict(orient="records")
+
+
+def _month_start_utc(ts_utc: int) -> int:
+    dt = datetime.fromtimestamp(ts_utc, tz=UTC)
+    return int(datetime(dt.year, dt.month, 1, tzinfo=UTC).timestamp())
+
+
+def _month_end_utc(ts_utc: int) -> int:
+    dt = datetime.fromtimestamp(ts_utc, tz=UTC)
+    if dt.month == 12:
+        nxt = datetime(dt.year + 1, 1, 1, tzinfo=UTC)
+    else:
+        nxt = datetime(dt.year, dt.month + 1, 1, tzinfo=UTC)
+    return int(nxt.timestamp()) - 1
+
+
+def _filter_monthly_files(files: list[Path], start_utc: int | None, end_utc: int | None) -> list[Path]:
+    if start_utc is None and end_utc is None:
+        return files
+    s_ym = datetime.fromtimestamp(start_utc, tz=UTC).strftime("%Y-%m") if start_utc is not None else "0000-00"
+    e_ym = datetime.fromtimestamp(end_utc, tz=UTC).strftime("%Y-%m") if end_utc is not None else "9999-99"
+    return [f for f in files if s_ym <= f.stem <= e_ym]
+
+
+def _detect_df_bar_gaps(open_times: Any, tf_sec: int) -> list[tuple[int, int, int, str]]:
+    """Detecta huecos intradía reales excluyendo fines de semana y mantenimiento diario 16:54-18:05 NY."""
+    if len(open_times) < 2:
+        return []
+    gaps: list[tuple[int, int, int, str]] = []
+    diffs = open_times[1:] - open_times[:-1]
+    bad_idx = (diffs > tf_sec).nonzero()[0]
+    for idx in bad_idx:
+        prev_t = int(open_times[idx])
+        curr_t = int(open_times[idx + 1])
+        diff = curr_t - prev_t
+        prev_ny = datetime.fromtimestamp(prev_t + tf_sec, tz=UTC).astimezone(TZ_NY)
+        curr_ny = datetime.fromtimestamp(curr_t, tz=UTC).astimezone(TZ_NY)
+        is_weekend = (prev_ny.weekday() == 4 and curr_ny.weekday() in (6, 0)) or diff >= 36 * 3600
+        is_daily_break = 16 <= prev_ny.hour <= 17 and 17 <= curr_ny.hour <= 18 and diff <= 95 * 60
+        if not is_weekend and not is_daily_break:
+            gaps.append((prev_t + tf_sec, curr_t, diff, f"Hueco intradía {diff}s"))
+    return gaps
+
+
+def _compute_joint_window(items: list[dict[str, Any]], require_ticks: bool) -> dict[str, Any]:
+    req_pairs = [("XAUUSD", "H1"), ("XAUUSD", "M15"), ("XAUUSD", "M5"), ("XAUUSD", "M1"), ("NAS100", "H1"), ("NAS100", "M15"), ("NAS100", "M5"), ("NAS100", "M1")]
+    if require_ticks:
+        req_pairs.extend([("USD_CALENDAR", "CALENDAR"), ("XAUUSD", "TICKS"), ("NAS100", "TICKS")])
+
+    lookup = {(it["asset"], it["kind"]): it for it in items}
+    starts = []
+    ends = []
+    missing = []
+    for a, k in req_pairs:
+        it = lookup.get((a, k))
+        if not it or it["earliest_utc"] is None or it["latest_utc"] is None:
+            missing.append(f"{a}:{k}")
+        else:
+            starts.append(int(it["earliest_utc"]))
+            ends.append(int(it["latest_utc"]))
+
+    if missing or not starts or max(starts) >= min(ends):
+        return {
+            "available": False,
+            "start_utc": None,
+            "end_utc": None,
+            "missing": missing,
+            "reason": f"Falta cobertura en {', '.join(missing)}" if missing else "Sin intersección temporal común",
+        }
+    j_start = max(starts)
+    j_end = min(ends)
+    return {
+        "available": True,
+        "start_utc": j_start,
+        "end_utc": j_end,
+        "start_iso": datetime.fromtimestamp(j_start, tz=UTC).isoformat(),
+        "end_iso": datetime.fromtimestamp(j_end, tz=UTC).isoformat(),
+        "days": round((j_end - j_start) / 86400.0, 2),
+        "missing": [],
+        "reason": "Cobertura conjunta verificada",
+    }
+
+
+def _merge_write_monthly_parquet(folder: Path, df: pd.DataFrame, ts_col: str, dedupe_subset: list[str] | None, chunk_start_ms_or_sec: int, chunk_end_ms_or_sec: int) -> list[Path]:
+    """Escribe datos por mes calendario UTC preservando filas previas fuera de la ventana del chunk."""
+    if df.empty:
+        return []
+    dt_series = pd.to_datetime(df[ts_col], unit="ms" if ts_col == "time_msc" else "s", utc=True)
+    df = df.copy()
+    df["_ym"] = dt_series.dt.strftime("%Y-%m")
+    written: list[Path] = []
+    for ym, grp in df.groupby("_ym"):
+        out_path = folder / f"{ym}.parquet"
+        clean_grp = grp.drop(columns=["_ym"])
+        if out_path.exists():
+            old_df = pd.read_parquet(out_path)
+            # Reemplazar únicamente el rango exacto del chunk para ser idempotente y conservar ticks idénticos en ms
+            keep_old = old_df[(old_df[ts_col] < chunk_start_ms_or_sec) | (old_df[ts_col] >= chunk_end_ms_or_sec)]
+            merged = pd.concat([keep_old, clean_grp], ignore_index=True)
+        else:
+            merged = clean_grp
+        if dedupe_subset:
+            merged = merged.drop_duplicates(subset=dedupe_subset)
+        merged = merged.sort_values(ts_col).reset_index(drop=True)
+        pq.write_table(pa.Table.from_pandas(merged, preserve_index=False), out_path, compression="snappy")
+        written.append(out_path)
+    return written
+
+
+class HistoricalDownloader:
+    """Descarga incremental y reanudable del máximo historial disponible en MT5 y calendario económico."""
+
+    def __init__(
+        self,
+        warehouse: HistoryWarehouse,
+        cfg: dict[str, Any],
+        gw: MT5Gateway | None = None,
+    ) -> None:
+        self.wh = warehouse
+        self.cfg = cfg
+        self.gw = gw or RealMT5Gateway()
+
+    def download_all(
+        self,
+        include_ticks: bool = True,
+        include_calendar: bool = True,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> CoverageReport:
+        """Descubre y descarga automáticamente el máximo historial accesible para XAUUSD y NAS100."""
+        if not self.gw.initialize():
+            raise RuntimeError(f"No se pudo conectar a MetaTrader 5 para descarga histórica: {self.gw.last_error()}")
+
+        try:
+            acct = self.gw.validate_account(str(self.cfg["broker"]), True, True, True, False)
+            if not acct.ok:
+                raise RuntimeError(f"Cuenta MT5 inválida para descarga: {acct.reason}")
+
+            now_utc = int(datetime.now(tz=UTC).timestamp())
+            # 1) Especificaciones reales y costos
+            for sym in ("XAUUSD", "NAS100"):
+                bsym = self.cfg["symbols"][sym]["broker_symbol"]
+                spec = self.gw.ensure_symbol(bsym)
+                if spec is None:
+                    raise RuntimeError(f"Símbolo {bsym} no disponible en MT5")
+                costs = {
+                    "commission_round_trip_per_lot": self.cfg["execution"]["commission_round_trip_per_lot"][sym],
+                    "slippage_buffer_ticks": self.cfg["execution"]["slippage_buffer_ticks"][sym],
+                }
+                self.wh.save_spec_snapshot(sym, spec, costs)
+
+            # 2) Velas históricas (retrocediendo por bloques hasta detectar inicio real)
+            for sym in ("XAUUSD", "NAS100"):
+                bsym = self.cfg["symbols"][sym]["broker_symbol"]
+                for tf in ("H1", "M15", "M5", "M1"):
+                    if cancel_check and cancel_check():
+                        return self.wh.rebuild_coverage_and_integrity()
+                    self._download_bars_backward(sym, bsym, tf, now_utc, progress_cb, cancel_check)
+
+            # 3) Ticks históricos Bid/Ask
+            if include_ticks:
+                for sym in ("XAUUSD", "NAS100"):
+                    bsym = self.cfg["symbols"][sym]["broker_symbol"]
+                    if cancel_check and cancel_check():
+                        return self.wh.rebuild_coverage_and_integrity()
+                    self._download_ticks_backward(sym, bsym, now_utc, progress_cb, cancel_check)
+
+            # 4) Calendario económico histórico verificable
+            if include_calendar:
+                cov_pre = self.wh.rebuild_coverage_and_integrity()
+                earliest_bar = min(
+                    (it["earliest_utc"] for it in cov_pre.items if it["earliest_utc"] is not None),
+                    default=now_utc - 90 * 86400,
+                )
+                self._download_calendar_backward(earliest_bar, now_utc, progress_cb, cancel_check)
+
+            return self.wh.rebuild_coverage_and_integrity()
+        finally:
+            self.gw.shutdown()
+
+    def _download_bars_backward(
+        self,
+        symbol: str,
+        broker_symbol: str,
+        tf: str,
+        now_utc: int,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+        cancel_check: Callable[[], bool] | None,
+    ) -> None:
+        chunk_sec = BAR_CHUNK_DAYS[tf] * 86400
+        # Alinear fin al borde actual + 1h para incluir últimas velas cerradas
+        cursor_end = ((now_utc // chunk_sec) + 1) * chunk_sec
+        empty_streak = 0
+        folder = self.wh.bars_dir / symbol / tf
+        folder.mkdir(parents=True, exist_ok=True)
+        tf_sec = TIMEFRAME_SECONDS[tf]
+
+        while cursor_end > EARLIEST_SEARCH_UTC:
+            if cancel_check and cancel_check():
+                break
+            cursor_start = max(EARLIEST_SEARCH_UTC, cursor_end - chunk_sec)
+            chunk_id = f"BARS:{symbol}:{tf}:{cursor_start}:{cursor_end}"
+            existing = self.wh.get_chunk(chunk_id)
+            is_open_tail = cursor_end > now_utc - 3600
+
+            if existing and existing["status"] == "COMPLETE" and not is_open_tail:
+                empty_streak = 0
+                cursor_end = cursor_start
+                continue
+            if existing and existing["status"] == "EMPTY" and not is_open_tail:
+                empty_streak += 1
+                if empty_streak >= 4:
+                    break
+                cursor_end = cursor_start
+                continue
+
+            bars = None
+            last_err = ""
+            for attempt in range(3):
+                bars = self.gw.get_bars_range(
+                    symbol,
+                    broker_symbol,
+                    tf,
+                    datetime.fromtimestamp(cursor_start, tz=UTC),
+                    datetime.fromtimestamp(min(cursor_end, now_utc), tz=UTC),
+                )
+                if bars is not None:
+                    break
+                last_err = str(self.gw.last_error())
+                time.sleep(0.35 * (attempt + 1))
+
+            if bars is None:
+                self.wh.upsert_chunk(chunk_id, symbol, tf, cursor_start, cursor_end, "ERROR", 0, None, None, 0, "", last_err)
+                cursor_end = cursor_start
+                continue
+
+            valid_bars = [b for b in bars if cursor_start <= b.open_time < cursor_end]
+            if not valid_bars:
+                empty_streak += 1
+                self.wh.upsert_chunk(chunk_id, symbol, tf, cursor_start, cursor_end, "EMPTY", 0, None, None, 0, "")
+                if progress_cb:
+                    progress_cb({"stage": "BARS", "symbol": symbol, "kind": tf, "chunk_start": cursor_start, "rows": 0, "status": "EMPTY"})
+                if empty_streak >= 4:
+                    break
+                cursor_end = cursor_start
+                continue
+
+            empty_streak = 0
+            df = pd.DataFrame(
+                [
+                    {
+                        "open_time": b.open_time,
+                        "close_time": b.close_time,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "tick_volume": b.tick_volume,
+                        "spread": b.spread,
+                    }
+                    for b in valid_bars
+                ]
+            )
+            written = _merge_write_monthly_parquet(folder, df, "open_time", ["open_time"], cursor_start, cursor_end)
+            gaps = _detect_df_bar_gaps(df["open_time"].sort_values().to_numpy(), tf_sec)
+            self.wh.upsert_chunk(
+                chunk_id,
+                symbol,
+                tf,
+                cursor_start,
+                cursor_end,
+                "COMPLETE",
+                len(df),
+                int(df["open_time"].min()),
+                int(df["close_time"].max()),
+                len(gaps),
+                str(written[-1]) if written else "",
+            )
+            if progress_cb:
+                progress_cb({"stage": "BARS", "symbol": symbol, "kind": tf, "chunk_start": cursor_start, "chunk_end": cursor_end, "rows": len(df), "status": "COMPLETE"})
+            cursor_end = cursor_start
+
+    def _download_ticks_backward(
+        self,
+        symbol: str,
+        broker_symbol: str,
+        now_utc: int,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+        cancel_check: Callable[[], bool] | None,
+    ) -> None:
+        import MetaTrader5 as mt5
+
+        chunk_sec = 86400  # 1 día por bloque para respetar memoria y límites MT5
+        cursor_end = ((now_utc // chunk_sec) + 1) * chunk_sec
+        empty_weekdays = 0
+        folder = self.wh.ticks_dir / symbol
+        folder.mkdir(parents=True, exist_ok=True)
+        # No buscar más allá del primer bar M1 disponible si existe
+        m1_cov = self.wh.load_bars_df(symbol, "M1")
+        min_limit = int(m1_cov["open_time"].min()) if not m1_cov.empty else now_utc - 365 * 86400
+
+        while cursor_end > max(EARLIEST_SEARCH_UTC, min_limit - 86400):
+            if cancel_check and cancel_check():
+                break
+            cursor_start = max(EARLIEST_SEARCH_UTC, cursor_end - chunk_sec)
+            chunk_id = f"TICKS:{symbol}:{cursor_start}:{cursor_end}"
+            existing = self.wh.get_chunk(chunk_id)
+            is_open_tail = cursor_end > now_utc - 3600
+
+            if existing and existing["status"] == "COMPLETE" and not is_open_tail:
+                empty_weekdays = 0
+                cursor_end = cursor_start
+                continue
+            if existing and existing["status"] == "EMPTY" and not is_open_tail:
+                if datetime.fromtimestamp(cursor_start, tz=UTC).weekday() < 5:
+                    empty_weekdays += 1
+                    if empty_weekdays >= 10:
+                        break
+                cursor_end = cursor_start
+                continue
+
+            raw = None
+            last_err = ""
+            # Usar copy_ticks_range directamente si es RealMT5Gateway o mock compatible
+            for attempt in range(3):
+                s_dt = utc_to_mt5_server_dt(datetime.fromtimestamp(cursor_start, tz=UTC))
+                e_dt = utc_to_mt5_server_dt(datetime.fromtimestamp(min(cursor_end, now_utc), tz=UTC))
+                if hasattr(self.gw, "copy_ticks_range"):
+                    raw = self.gw.copy_ticks_range(broker_symbol, s_dt, e_dt)
+                elif hasattr(self.gw, "mt5"):
+                    raw = self.gw.mt5.copy_ticks_range(broker_symbol, s_dt, e_dt, mt5.COPY_TICKS_INFO)
+                else:
+                    raw = []
+                if raw is not None:
+                    break
+                last_err = str(self.gw.last_error())
+                time.sleep(0.35 * (attempt + 1))
+
+            if raw is None:
+                self.wh.upsert_chunk(chunk_id, symbol, "TICKS", cursor_start, cursor_end, "ERROR", 0, None, None, 0, "", last_err)
+                cursor_end = cursor_start
+                continue
+
+            if len(raw) == 0:
+                if datetime.fromtimestamp(cursor_start, tz=UTC).weekday() < 5:
+                    empty_weekdays += 1
+                self.wh.upsert_chunk(chunk_id, symbol, "TICKS", cursor_start, cursor_end, "EMPTY", 0, None, None, 0, "")
+                if progress_cb:
+                    progress_cb({"stage": "TICKS", "symbol": symbol, "kind": "TICKS", "chunk_start": cursor_start, "rows": 0, "status": "EMPTY"})
+                if empty_weekdays >= 10:
+                    break
+                cursor_end = cursor_start
+                continue
+
+            empty_weekdays = 0
+            # Vectorizar conversión server_msc -> UTC_msc con el offset de la ventana diaria
+            arr_t_msc = raw["time_msc"]
+            arr_bid = raw["bid"]
+            arr_ask = raw["ask"]
+            arr_flags = raw["flags"]
+            # Calcular offset por los extremos del día (solo cambia 1h en 2 domingos al año; si cambia dentro del día usar función exacta)
+            off_s = mt5_server_msc_to_utc_msc(int(arr_t_msc[0])) - int(arr_t_msc[0])
+            off_e = mt5_server_msc_to_utc_msc(int(arr_t_msc[-1])) - int(arr_t_msc[-1])
+            if off_s == off_e:
+                utc_msc = arr_t_msc.astype("int64") + off_s
+            else:
+                utc_msc = pd.Series([mt5_server_msc_to_utc_msc(int(x)) for x in arr_t_msc], dtype="int64").to_numpy()
+
+            s_ms = cursor_start * 1000
+            e_ms = cursor_end * 1000
+            mask = (utc_msc >= s_ms) & (utc_msc < e_ms) & (arr_bid > 0) & (arr_ask > arr_bid)
+            df = pd.DataFrame(
+                {
+                    "time_msc": utc_msc[mask],
+                    "time_sec": (utc_msc[mask] // 1000).astype("int64"),
+                    "bid": arr_bid[mask].astype("float64"),
+                    "ask": arr_ask[mask].astype("float64"),
+                    "flags": arr_flags[mask].astype("int32"),
+                }
+            )
+            if df.empty:
+                if datetime.fromtimestamp(cursor_start, tz=UTC).weekday() < 5:
+                    empty_weekdays += 1
+                self.wh.upsert_chunk(chunk_id, symbol, "TICKS", cursor_start, cursor_end, "EMPTY", 0, None, None, 0, "")
+                if empty_weekdays >= 10:
+                    break
+                cursor_end = cursor_start
+                continue
+
+            written = _merge_write_monthly_parquet(folder, df, "time_msc", None, s_ms, e_ms)
+            self.wh.upsert_chunk(
+                chunk_id,
+                symbol,
+                "TICKS",
+                cursor_start,
+                cursor_end,
+                "COMPLETE",
+                len(df),
+                int(df["time_sec"].min()),
+                int(df["time_sec"].max()),
+                0,
+                str(written[-1]) if written else "",
+            )
+            if progress_cb:
+                progress_cb({"stage": "TICKS", "symbol": symbol, "kind": "TICKS", "chunk_start": cursor_start, "chunk_end": cursor_end, "rows": len(df), "status": "COMPLETE"})
+            cursor_end = cursor_start
+
+    def _download_calendar_backward(
+        self,
+        earliest_target_utc: int,
+        now_utc: int,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+        cancel_check: Callable[[], bool] | None,
+    ) -> None:
+        """Descarga eventos económicos históricos reales mes a mes desde TradingView + Faireconomy."""
+        before_m = int(self.cfg["news"]["block_before_minutes"])
+        after_m = int(self.cfg["news"]["block_after_minutes"])
+
+        now_dt = datetime.fromtimestamp(now_utc, tz=UTC)
+        cur_y, cur_m = now_dt.year, now_dt.month
+        min_dt = datetime.fromtimestamp(earliest_target_utc, tz=UTC)
+        min_ym = (min_dt.year, min_dt.month)
+
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Origin": "https://www.tradingview.com",
+            "Referer": "https://www.tradingview.com/",
+        }
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            while (cur_y, cur_m) >= min_ym:
+                if cancel_check and cancel_check():
+                    break
+                m_start = datetime(cur_y, cur_m, 1, tzinfo=UTC)
+                if cur_m == 12:
+                    m_end = datetime(cur_y + 1, 1, 1, tzinfo=UTC) - timedelta(seconds=1)
+                else:
+                    m_end = datetime(cur_y, cur_m + 1, 1, tzinfo=UTC) - timedelta(seconds=1)
+
+                s_u = int(m_start.timestamp())
+                e_u = int(m_end.timestamp())
+                ym = f"{cur_y:04d}-{cur_m:02d}"
+                chunk_id = f"CAL:USD:{ym}"
+                existing = self.wh.get_chunk(chunk_id)
+                is_current_month = (cur_y, cur_m) == (now_dt.year, now_dt.month)
+
+                if existing and existing["status"] == "COMPLETE" and not is_current_month:
+                    cur_y, cur_m = (cur_y - 1, 12) if cur_m == 1 else (cur_y, cur_m - 1)
+                    continue
+
+                events: list[dict[str, Any]] = []
+                err_msg = ""
+                url = (
+                    "https://economic-calendar.tradingview.com/events"
+                    f"?from={m_start.strftime('%Y-%m-%dT00:00:00.000Z')}"
+                    f"&to={m_end.strftime('%Y-%m-%dT23:59:59.000Z')}&countries=US"
+                )
+                for attempt in range(3):
+                    try:
+                        resp = client.get(url, headers=headers)
+                        if resp.status_code == 200:
+                            raw_list = resp.json().get("result") or []
+                            for item in raw_list:
+                                imp_num = item.get("importance", 0)
+                                imp_str = "High" if imp_num >= 1 else ("Medium" if imp_num == 0 else "Low")
+                                date_s = str(item.get("date") or "")
+                                title = str(item.get("title") or "").strip()
+                                curr = str(item.get("currency") or "USD").upper()
+                                if not date_s or not title:
+                                    continue
+                                ev_utc = int(datetime.fromisoformat(date_s.replace("Z", "+00:00")).astimezone(UTC).timestamp())
+                                eid = hashlib.sha256(f"{curr}|{imp_str}|{ev_utc}|{title}".encode("utf-8")).hexdigest()[:24]
+                                events.append(
+                                    {
+                                        "event_id": eid,
+                                        "title": title,
+                                        "currency": curr,
+                                        "impact": imp_str,
+                                        "event_utc": ev_utc,
+                                        "block_start_utc": ev_utc - before_m * 60,
+                                        "block_end_utc": ev_utc + after_m * 60,
+                                        "source": "TRADINGVIEW_CALENDAR_API",
+                                        "forecast": str(item.get("forecast") if item.get("forecast") is not None else ""),
+                                        "previous": str(item.get("previous") if item.get("previous") is not None else ""),
+                                    }
+                                )
+                            break
+                        err_msg = f"HTTP {resp.status_code}"
+                    except Exception as exc:
+                        err_msg = str(exc)
+                    time.sleep(0.4 * (attempt + 1))
+
+                # Fusionar con Faireconomy para el mes actual (captura también eventos Holiday / etiquetas FF)
+                if is_current_month:
+                    try:
+                        r_ff = client.get(str(self.cfg["news"]["primary_url"]))
+                        if r_ff.status_code == 200 and isinstance(r_ff.json(), list):
+                            ff_evs = parse_calendar_events_faireconomy(r_ff.json(), before_m, after_m, "FAIRECONOMY_FF_JSON")
+                            for fe in ff_evs:
+                                if s_u <= fe["event_utc"] <= e_u:
+                                    events.append({k: fe[k] for k in ("event_id", "title", "currency", "impact", "event_utc", "block_start_utc", "block_end_utc", "source", "forecast", "previous")})
+                    except Exception:
+                        pass
+
+                if events:
+                    df = pd.DataFrame(events).drop_duplicates(subset=["event_id"]).sort_values("event_utc").reset_index(drop=True)
+                    out_p = self.wh.cal_dir / f"{ym}.parquet"
+                    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), out_p, compression="snappy")
+                    self.wh.upsert_chunk(chunk_id, "USD_CALENDAR", "CALENDAR", s_u, e_u, "COMPLETE", len(df), int(df["event_utc"].min()), int(df["event_utc"].max()), 0, str(out_p))
+                    if progress_cb:
+                        progress_cb({"stage": "CALENDAR", "symbol": "USD", "kind": ym, "rows": len(df), "status": "COMPLETE"})
+                else:
+                    self.wh.upsert_chunk(chunk_id, "USD_CALENDAR", "CALENDAR", s_u, e_u, "ERROR" if err_msg else "EMPTY", 0, None, None, 0, "", err_msg)
+
+                cur_y, cur_m = (cur_y - 1, 12) if cur_m == 1 else (cur_y, cur_m - 1)

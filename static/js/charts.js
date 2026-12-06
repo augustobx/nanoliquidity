@@ -6,6 +6,7 @@
   let candleSeries = null;
   let priceLines = [];
   let curveChart = null;
+  let ddChart = null;
 
   function argTimeFormatter(tsSec) {
     try {
@@ -251,5 +252,39 @@
     }
     area.setData(data);
     curveChart.timeScale().fitContent();
+  };
+
+  window.renderDrawdownCurve = function renderDrawdownCurve(containerId, ddPoints) {
+    const el = document.getElementById(containerId);
+    if (!el || !window.LightweightCharts) return;
+    if (ddChart) {
+      ddChart.remove();
+      ddChart = null;
+    }
+    const tc = themeColors();
+    ddChart = window.LightweightCharts.createChart(el, {
+      width: el.clientWidth,
+      height: 260,
+      layout: { background: { color: tc.bg }, textColor: tc.text },
+      grid: { vertLines: { color: tc.grid }, horzLines: { color: tc.grid } },
+      rightPriceScale: { borderColor: tc.border },
+      timeScale: { borderColor: tc.border, timeVisible: true },
+      localization: { timeFormatter: argTimeFormatter },
+    });
+    const area = ddChart.addAreaSeries({
+      lineColor: "#DC2626",
+      topColor: "rgba(220, 38, 38, 0.28)",
+      bottomColor: "rgba(220, 38, 38, 0.02)",
+      lineWidth: 2,
+    });
+    const data = (ddPoints || []).map((pt) => ({
+      time: pt.time_utc,
+      value: -Math.abs(Number(pt.drawdown_usd || 0)),
+    }));
+    for (let i = 1; i < data.length; i++) {
+      if (data[i].time <= data[i - 1].time) data[i].time = data[i - 1].time + 1;
+    }
+    area.setData(data);
+    ddChart.timeScale().fitContent();
   };
 })();

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from nanoliquidity.accounting import AccountingService
 from nanoliquidity.dashboard_api import create_app
 from nanoliquidity.db import Database
-from nanoliquidity.time_utils import TZ_ARG, UTC
+from nanoliquidity.time_utils import TZ_ARG, TZ_NY, UTC
 from tests.conftest import make_bar
 
 
@@ -114,3 +114,63 @@ def test_history_yesterday_custom_overnight_metrics_and_exports(temp_env):
         joined = "".join(zf.read(n).decode("utf-8", errors="ignore") for n in names)
         assert "pbkdf2_sha256" not in joined
         assert "NanoPass2026!" not in joined
+
+    # Backtesting API: cobertura, validación, ejecución síncrona, detalle, chart replay y exportación
+    cov_res = client.get("/api/backtest/coverage")
+    assert cov_res.status_code == 200
+    assert "coverage" in cov_res.json() and "code_manifest" in cov_res.json()
+
+    # Sin CSRF -> 403
+    assert client.post("/api/backtest/runs/start", json={"period_preset": "max_m1"}).status_code == 403
+
+    # Sin historial -> error 400 honesto (sin inventar datos)
+    r_empty = client.post("/api/backtest/runs/start", json={"period_preset": "max_m1"}, headers={"X-NL-CSRF": csrf})
+    assert r_empty.status_code == 400
+
+    # Poblar warehouse mínimo y lanzar backtest vía API
+    from nanoliquidity.history_downloader import HistoryWarehouse
+    from tests.conftest import default_nas_spec, default_xau_spec
+    from tests.test_backtest_and_parity import _build_multi_day_gold_scenario, _write_bars_to_warehouse, _write_calendar_to_warehouse, _write_ticks_to_warehouse
+
+    wh = HistoryWarehouse(cfg_path.parent / "data" / "history")
+    wh.save_spec_snapshot("XAUUSD", default_xau_spec(), {"commission_round_trip_per_lot": 7.34, "slippage_buffer_ticks": 1})
+    wh.save_spec_snapshot("NAS100", default_nas_spec(), {"commission_round_trip_per_lot": 0.0, "slippage_buffer_ticks": 2})
+    start_active = int(datetime(2026, 12, 7, 0, 0, tzinfo=TZ_NY).astimezone(UTC).timestamp())
+    _, _, _, _, bars, ticks_xau = _build_multi_day_gold_scenario(start_active)
+    for (sym, tf), arr in bars.items():
+        _write_bars_to_warehouse(wh, sym, tf, arr)
+    _write_ticks_to_warehouse(wh, "XAUUSD", ticks_xau)
+    _write_calendar_to_warehouse(wh, [{"event_id": "c1", "title": "USD CPI", "currency": "USD", "impact": "High", "event_utc": start_active + 1800, "block_start_utc": start_active + 900, "block_end_utc": start_active + 2700, "source": "TEST", "forecast": "3.0", "previous": "3.0"}])
+
+    # Rechazar RR < 4
+    r_bad_bt = client.post(
+        "/api/backtest/runs/start",
+        json={"period_preset": "custom", "from_date": "2026-12-07", "to_date": "2026-12-08", "min_rr": 2.5},
+        headers={"X-NL-CSRF": csrf},
+    )
+    assert r_bad_bt.status_code == 400
+
+    r_ok_bt = client.post(
+        "/api/backtest/runs/start",
+        json={
+            "period_preset": "custom",
+            "from_date": "2026-12-07",
+            "to_date": "2026-12-08",
+            "warmup_days": 3,
+            "modalities": ["GOLD_LIQUIDITY_TREND", "GOLD_LIQUIDITY_FREE"],
+            "sync": True,
+        },
+        headers={"X-NL-CSRF": csrf},
+    )
+    assert r_ok_bt.status_code == 200
+    rid = r_ok_bt.json()["run_id"]
+    assert r_ok_bt.json()["status"] == "COMPLETED"
+
+    det = client.get(f"/api/backtest/runs/{rid}").json()
+    assert det["summary"]["closed_count"] >= 1
+    pid = det["trades"][0]["position_id"]
+    tr_ch = client.get(f"/api/backtest/runs/{rid}/chart/{pid}?timeframe=M5").json()
+    assert tr_ch["selected_trade"]["position_id"] == pid and len(tr_ch["bars"]) > 0
+    assert client.get(f"/api/backtest/runs/{rid}/export/trades").status_code == 200
+    assert client.get(f"/api/backtest/runs/{rid}/export/json").status_code == 200
+    assert client.post(f"/api/backtest/runs/{rid}/pause", json={}).status_code == 403

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from bisect import bisect_right
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
+from .clock import Clock, RealClock
 from .liquidity import classify_h1_structure, detect_pivots
 from .models import (
     Bar,
@@ -102,12 +103,15 @@ def check_h1_filter(modality: ModalityId, direction: Side, h1_bias: StructureBia
 class LiquidityHunterEngine:
     """Motor único compartiendo detección de barrido, recuperación, MSS, retroceso y gatillo M1 para XAUUSD."""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], clock: Clock | None = None) -> None:
         self.cfg = cfg
+        self.clock: Clock = clock or RealClock()
         self.active_setups: dict[str, LiquiditySetup] = {}
         self.consumed_level_ids: set[str] = set()
         self.emitted_shared_keys: set[str] = set()
         self.last_m5_time: int = 0
+        self._cached_h1: tuple[int, H1StructureSnapshot] | None = None
+        self._cached_m5_pivots: tuple[int, list[Any]] | None = None
 
     def _sl_price(self, direction: Side, sweep_extreme: float, tick_size: float) -> float:
         buf = int(self.cfg["execution"]["sl_buffer_ticks"]) * tick_size
@@ -126,7 +130,7 @@ class LiquidityHunterEngine:
         decision_data: dict[str, Any] | None = None,
         ts_utc: str | None = None,
     ) -> LiquidityTransition:
-        now_iso = ts_utc or datetime.now(tz=UTC).isoformat()
+        now_iso = ts_utc or self.clock.iso_now()
         tr = LiquidityTransition(
             ts_utc=now_iso,
             symbol=setup.symbol,
@@ -196,35 +200,73 @@ class LiquidityHunterEngine:
         retest_win_sec = int(sl_cfg["retest_window_minutes"]) * 60
         retest_tol = int(ex_cfg["retest_tolerance_ticks"]) * tick_size
 
-        closed_m5 = [b for b in sorted(m5_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
-        closed_m1 = [b for b in sorted(m1_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
-        closed_h1 = [b for b in sorted(h1_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+        closed_m5 = [b for b in m5_bars if b.close_time <= now_utc]
+        closed_m1 = [b for b in m1_bars if b.close_time <= now_utc]
+        closed_h1 = [b for b in h1_bars if b.close_time <= now_utc]
 
-        h1_snap = classify_h1_structure(
-            closed_h1,
-            as_of_utc=now_utc,
-            left=int(sl_cfg["h1_pivot_left"]),
-            right=int(sl_cfg["h1_pivot_right"]),
-        )
-        m5_pivots = detect_pivots(
-            closed_m5,
-            left=int(sl_cfg["m5_pivot_left"]),
-            right=int(sl_cfg["m5_pivot_right"]),
-            as_of_utc=now_utc,
-        )
+        # Asegurar orden cronológico si el proveedor no lo garantiza
+        if len(closed_m5) > 1 and closed_m5[0].open_time > closed_m5[-1].open_time:
+            closed_m5.sort(key=lambda x: x.open_time)
+        if len(closed_m1) > 1 and closed_m1[0].open_time > closed_m1[-1].open_time:
+            closed_m1.sort(key=lambda x: x.open_time)
+        if len(closed_h1) > 1 and closed_h1[0].open_time > closed_h1[-1].open_time:
+            closed_h1.sort(key=lambda x: x.open_time)
+
+        last_h1_close = closed_h1[-1].close_time if closed_h1 else 0
+        if self._cached_h1 is not None and self._cached_h1[0] == last_h1_close and last_h1_close > 0:
+            h1_snap = self._cached_h1[1]
+        else:
+            h1_snap = classify_h1_structure(
+                closed_h1,
+                as_of_utc=now_utc,
+                left=int(sl_cfg["h1_pivot_left"]),
+                right=int(sl_cfg["h1_pivot_right"]),
+            )
+            if last_h1_close > 0:
+                self._cached_h1 = (last_h1_close, h1_snap)
+
+        last_m5_close = closed_m5[-1].close_time if closed_m5 else 0
+        if self._cached_m5_pivots is not None and self._cached_m5_pivots[0] == last_m5_close and last_m5_close > 0:
+            m5_pivots = self._cached_m5_pivots[1]
+        else:
+            m5_pivots = detect_pivots(
+                closed_m5,
+                left=int(sl_cfg["m5_pivot_left"]),
+                right=int(sl_cfg["m5_pivot_right"]),
+                as_of_utc=now_utc,
+            )
+            if last_m5_close > 0:
+                self._cached_m5_pivots = (last_m5_close, m5_pivots)
 
         emitted_signals: list[SharedLiquiditySignal] = []
         transitions: list[LiquidityTransition] = []
 
-        # Evaluar únicamente velas M5 nuevas o necesarias para setups activos
+        # Evaluar únicamente velas M5 nuevas o necesarias para setups activos (incremental O(1) por tick)
         if self.last_m5_time == 0 and closed_m5:
-            # Al iniciar, solo evaluar la última vela M5 cerrada para detección nueva (no retro-ejecutar pasado lejano)
-            scan_m5 = closed_m5[-1:]
+            scan_m5_start = closed_m5[-1].open_time
         else:
-            scan_m5 = [b for b in closed_m5 if b.open_time > self.last_m5_time]
+            scan_m5_start = self.last_m5_time + 1
 
-        # Primero avanzar setups activos en cada vela M5 nueva (y M1 posteriores a MSS)
-        for m5 in closed_m5:
+        earliest_active_m5 = min(
+            (
+                s.last_processed_m5_time + 1
+                for s in self.active_setups.values()
+                if s.state
+                not in (
+                    SetupState.SETUP_INVALIDATED,
+                    SetupState.SETUP_EXPIRED,
+                    SetupState.READY_TO_EXECUTE,
+                    SetupState.POSITION_OPEN,
+                    SetupState.POSITION_CLOSED,
+                )
+            ),
+            default=scan_m5_start,
+        )
+        slice_from_t = min(scan_m5_start, earliest_active_m5)
+        m5_opens = [b.open_time for b in closed_m5]
+        start_idx = bisect_right(m5_opens, slice_from_t - 1) if closed_m5 else 0
+
+        for m5 in closed_m5[start_idx:]:
             # 1) Avanzar setups ya existentes hasta m5.close_time
             for sid, setup in list(self.active_setups.items()):
                 if setup.state in (
@@ -244,7 +286,7 @@ class LiquidityHunterEngine:
                     )
 
             # 2) Detectar nuevos barridos solo en scan_m5
-            if m5 in scan_m5:
+            if m5.open_time >= scan_m5_start:
                 self._detect_new_sweeps(m5, levels, m5_pivots, tick_size, reclaim_max_bars, mss_max_bars, transitions)
 
         if closed_m5:
@@ -472,7 +514,7 @@ class LiquidityHunterEngine:
             # Verificar que el pivote de MSS no esté ya roto al momento del barrido de manera incompatible
             setup_id = f"LIQ-{m5.symbol}-{direction.value}-{m5.open_time}-{uuid.uuid4().hex[:6]}"
             shared_key = f"{m5.symbol}:{lvl.level_id}:{direction.value}:{m5.open_time}"
-            now_iso = datetime.now(tz=UTC).isoformat()
+            now_iso = self.clock.iso_now()
 
             lvl.status = LevelStatus.SWEPT
             lvl.swept_at_utc = m5.close_time

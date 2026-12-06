@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .clock import Clock, RealClock
 from .market_data import check_interval_completeness
 from .models import Bar, LevelStatus, LiquidityLevel, SetupState, Side
 from .time_utils import TZ_NY, UTC, session_window_utc, us_observed_holiday
@@ -91,8 +92,9 @@ class ORBSignal:
 class NasdaqORBEngine:
     """Motor determinista de Opening Range Breakout (09:30-09:45 NY) con retesteo obligatorio hasta 11:00 NY."""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], clock: Clock | None = None) -> None:
         self.cfg = cfg
+        self.clock: Clock = clock or RealClock()
         self.ranges_by_date: dict[str, OpeningRangeState] = {}
         self.active_setups: dict[str, ORBSetup] = {}
         self.consumed_breakout_bars: set[tuple[str, str, int]] = set()
@@ -113,7 +115,7 @@ class NasdaqORBEngine:
         prices: dict[str, Any] | None = None,
         decision_data: dict[str, Any] | None = None,
     ) -> ORBTransition:
-        now_iso = datetime.now(tz=UTC).isoformat()
+        now_iso = self.clock.iso_now()
         tr = ORBTransition(
             ts_utc=now_iso,
             symbol=setup.symbol,
@@ -382,7 +384,7 @@ class NasdaqORBEngine:
                             self.consumed_breakout_bars.add(bkey)
                             setup_id = f"ORB-NAS100-{direction.value}-{m5.open_time}-{uuid.uuid4().hex[:6]}"
                             shared_key = f"NAS100:ORB:{or_state.operational_date}:{direction.value}:{m5.open_time}"
-                            now_iso = datetime.now(tz=UTC).isoformat()
+                            now_iso = self.clock.iso_now()
                             setup = ORBSetup(
                                 setup_id=setup_id,
                                 symbol="NAS100",

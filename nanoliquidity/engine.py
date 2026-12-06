@@ -15,7 +15,8 @@ from typing import Any
 
 from .accounting import AccountingService
 from .calendar_service import EconomicCalendarService
-from .config import load_config, utc_iso_now
+from .clock import Clock, RealClock
+from .config import load_config
 from .db import Database
 from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS, resolve_effective_weekly_close
 from .liquidity import LiquidityLevel, classify_h1_structure, compute_sessions_and_liquidity, detect_pivots
@@ -74,36 +75,51 @@ class NanoLiquidityEngine:
         cfg_path: str | Path,
         gw: MT5Gateway | None = None,
         demo_orders_authorized: bool = False,
+        clock: Clock | None = None,
+        persist_live_state: bool = True,
+        parity_recorder: Any = None,
+        cfg_override: dict[str, Any] | None = None,
     ) -> None:
         self.cfg_path = Path(cfg_path)
-        self.cfg = load_config(self.cfg_path)
+        self.cfg = cfg_override if cfg_override is not None else load_config(self.cfg_path)
+        self.clock: Clock = clock or RealClock()
         self.demo_orders_authorized = demo_orders_authorized
-        if demo_orders_authorized and self.cfg["operational_mode"] == OperationalMode.MONITOR_ONLY.value:
+        self.persist_live_state = persist_live_state
+        self.parity_recorder = parity_recorder
+
+        if self.cfg["operational_mode"] == OperationalMode.BACKTEST.value:
+            if gw is None or isinstance(gw, RealMT5Gateway) or not self.clock.is_virtual:
+                raise RuntimeError("SEGURIDAD: El modo BACKTEST requiere reloj virtual y broker virtual aislado.")
+        elif demo_orders_authorized and self.cfg["operational_mode"] == OperationalMode.MONITOR_ONLY.value:
             self.cfg["operational_mode"] = OperationalMode.DEMO_ORDERS.value
 
         db_path = Path(self.cfg["db_path"])
         if not db_path.is_absolute():
             db_path = self.cfg_path.parent / db_path
-        self.db = Database(db_path)
+        self.db = Database(db_path, clock=self.clock)
         self.gw = gw or RealMT5Gateway()
         self.market_data = MarketDataService(self.gw, self.cfg)
-        self.budget_mgr = RiskBudgetManager(self.db, self.cfg)
-        self.calendar = EconomicCalendarService(self.db, self.cfg)
-        self.execution = ExecutionManager(self.gw, self.db, self.cfg, self.budget_mgr)
+        self.budget_mgr = RiskBudgetManager(self.db, self.cfg, clock=self.clock)
+        self.calendar = EconomicCalendarService(self.db, self.cfg, clock=self.clock)
+        self.execution = ExecutionManager(self.gw, self.db, self.cfg, self.budget_mgr, clock=self.clock)
         self.accounting = AccountingService(self.db)
 
-        self.gold_engine = LiquidityHunterEngine(self.cfg)
-        self.orb_engine = NasdaqORBEngine(self.cfg)
+        self.gold_engine = LiquidityHunterEngine(self.cfg, clock=self.clock)
+        self.orb_engine = NasdaqORBEngine(self.cfg, clock=self.clock)
 
         self.expected_account_key: str | None = None
         self.last_calendar_refresh_utc: int = 0
         self.last_config_mtime: float = self.cfg_path.stat().st_mtime if self.cfg_path.exists() else 0.0
         self.persisted_levels: dict[str, dict[str, LiquidityLevel]] = {"XAUUSD": {}, "NAS100": {}}
+        self._cached_sessions_levels: dict[str, tuple[int, list[Any], list[LiquidityLevel]]] = {}
+        self._last_persisted_bar: dict[tuple[str, str], int] = {}
+        self._last_or_status_persisted: str = ""
+        self._cycle_count: int = 0
         self._running = False
 
     def startup(self, now_utc: int | None = None) -> None:
         """Inicializa conexión MT5, verifica cuenta, recupera estado y reconcilia posiciones."""
-        now_ts = int(now_utc if now_utc is not None else datetime.now(tz=UTC).timestamp())
+        now_ts = int(now_utc if now_utc is not None else self.clock.now_utc())
         if not self.gw.initialize():
             raise RuntimeError(f"No se pudo inicializar MT5: {self.gw.last_error()}")
 
@@ -133,13 +149,15 @@ class NanoLiquidityEngine:
         )
 
     def _is_demo_orders_active(self) -> bool:
+        if self.cfg["operational_mode"] == OperationalMode.BACKTEST.value:
+            return self.clock.is_virtual and not isinstance(self.gw, RealMT5Gateway)
         return (
             self.demo_orders_authorized
             and self.cfg["operational_mode"] == OperationalMode.DEMO_ORDERS.value
         )
 
     def _maybe_reload_config(self) -> None:
-        if not self.cfg_path.exists():
+        if self.clock.is_virtual or not self.cfg_path.exists():
             return
         mtime = self.cfg_path.stat().st_mtime
         if mtime <= self.last_config_mtime:
@@ -198,12 +216,13 @@ class NanoLiquidityEngine:
             for r in rows:
                 conn.execute(
                     "UPDATE setups SET state='SETUP_EXPIRED', reason='Setup expirado/descartado al reiniciar el motor para evitar entradas retroactivas', updated_utc=? WHERE setup_id=?",
-                    (utc_iso_now(), r["setup_id"]),
+                    (self.clock.iso_now(), r["setup_id"]),
                 )
 
     def run_once(self, now_utc: int | None = None) -> dict[str, Any]:
         """Ejecuta un ciclo completo determinista del motor."""
-        now_ts = int(now_utc if now_utc is not None else datetime.now(tz=UTC).timestamp())
+        now_ts = int(now_utc if now_utc is not None else self.clock.now_utc())
+        self._cycle_count += 1
         self._maybe_reload_config()
 
         # 1) Validar cuenta y terminal MT5
@@ -276,30 +295,55 @@ class NanoLiquidityEngine:
             xau_h1 = xau_feed.bars.get("H1", [])
             xau_m15 = xau_feed.bars.get("M15", [])
 
-            xau_sessions, xau_levels = compute_sessions_and_liquidity(
-                "XAUUSD",
-                xau_m5,
-                now_ts,
-                xau_feed.spec.trade_tick_size,
-                int(self.cfg["strategy_liquidity"]["level_consolidate_ticks"]),
-                self.persisted_levels["XAUUSD"],
-            )
-            self._persist_sessions(xau_sessions)
-            self._persist_levels("XAUUSD", xau_levels)
-            self._persist_pivots("XAUUSD", "H1", detect_pivots(xau_h1, 2, 2, now_ts)[-20:])
-            self._persist_pivots("XAUUSD", "M5", detect_pivots(xau_m5, 2, 2, now_ts)[-30:])
-            self._persist_pivots("XAUUSD", "M15", detect_pivots(xau_m15, 2, 2, now_ts)[-20:])
+            xau_m5_close = xau_m5[-1].close_time if xau_m5 else 0
+            xau_h1_close = xau_h1[-1].close_time if xau_h1 else 0
+            xau_m15_close = xau_m15[-1].close_time if xau_m15 else 0
 
-            # Contexto M15 informativo (sin filtros ocultos)
-            m15_snap = classify_h1_structure(xau_m15, now_ts, 2, 2) if xau_m15 else None
+            cached_x = self._cached_sessions_levels.get("XAUUSD")
+            forming_ended_x = cached_x is not None and any(s.status == "FORMING" and now_ts >= s.end_utc for s in cached_x[1])
+            if cached_x is None or cached_x[0] != xau_m5_close or forming_ended_x:
+                xau_sessions, xau_levels = compute_sessions_and_liquidity(
+                    "XAUUSD",
+                    xau_m5,
+                    now_ts,
+                    xau_feed.spec.trade_tick_size,
+                    int(self.cfg["strategy_liquidity"]["level_consolidate_ticks"]),
+                    self.persisted_levels["XAUUSD"],
+                )
+                self._cached_sessions_levels["XAUUSD"] = (xau_m5_close, xau_sessions, xau_levels)
+                self._persist_sessions(xau_sessions)
+                self._persist_levels("XAUUSD", xau_levels)
+            else:
+                _, xau_sessions, xau_levels = cached_x
+
+            if xau_h1_close and self._last_persisted_bar.get(("XAUUSD", "H1")) != xau_h1_close:
+                self._persist_pivots("XAUUSD", "H1", detect_pivots(xau_h1, 2, 2, now_ts)[-20:])
+                self._last_persisted_bar[("XAUUSD", "H1")] = xau_h1_close
+                h1_changed = True
+            else:
+                h1_changed = False
+
+            if xau_m5_close and self._last_persisted_bar.get(("XAUUSD", "M5")) != xau_m5_close:
+                self._persist_pivots("XAUUSD", "M5", detect_pivots(xau_m5, 2, 2, now_ts)[-30:])
+                self._last_persisted_bar[("XAUUSD", "M5")] = xau_m5_close
+
+            if xau_m15_close and self._last_persisted_bar.get(("XAUUSD", "M15")) != xau_m15_close:
+                self._persist_pivots("XAUUSD", "M15", detect_pivots(xau_m15, 2, 2, now_ts)[-20:])
+                m15_snap = classify_h1_structure(xau_m15, now_ts, 2, 2)
+                self._persist_structure("XAUUSD", "M15", m15_snap)
+                self._last_persisted_bar[("XAUUSD", "M15")] = xau_m15_close
+                self._cached_m15_snap = m15_snap
+            else:
+                m15_snap = getattr(self, "_cached_m15_snap", None)
 
             shared_signals, trs, h1_snap = self.gold_engine.process_closed_bars(
                 xau_m5, xau_m1, xau_h1, xau_levels, xau_feed.spec.trade_tick_size, now_ts
             )
-            self._persist_structure("XAUUSD", "H1", h1_snap)
-            if m15_snap:
-                self._persist_structure("XAUUSD", "M15", m15_snap)
-            self._persist_gold_setups_and_transitions(trs)
+            if h1_changed:
+                self._persist_structure("XAUUSD", "H1", h1_snap)
+            if trs:
+                self._persist_levels("XAUUSD", xau_levels)
+                self._persist_gold_setups_and_transitions(trs)
 
             # Evaluar señales compartidas para V1 y V2 con prioridad alternada
             for sig in shared_signals:
@@ -316,9 +360,10 @@ class NanoLiquidityEngine:
                     now_ts=now_ts,
                 )
 
-            modality_live.update(
-                self._build_gold_live_views(xau_feed, xau_levels, h1_snap, m15_snap, news_block, weekly_statuses["XAUUSD"], budget_snap, now_ts)
-            )
+            if not self.clock.is_virtual or self._cycle_count % 60 == 0 or trs or shared_signals:
+                modality_live.update(
+                    self._build_gold_live_views(xau_feed, xau_levels, h1_snap, m15_snap, news_block, weekly_statuses["XAUUSD"], budget_snap, now_ts)
+                )
         else:
             for mod_id in (ModalityId.GOLD_LIQUIDITY_TREND.value, ModalityId.GOLD_LIQUIDITY_FREE.value):
                 modality_live[mod_id] = self._unavailable_live_view(mod_id, "XAUUSD", feeds.get("XAUUSD"))
@@ -329,24 +374,42 @@ class NanoLiquidityEngine:
             nas_m1 = nas_feed.bars.get("M1", [])
             nas_m15 = nas_feed.bars.get("M15", [])
 
-            nas_sessions, nas_levels = compute_sessions_and_liquidity(
-                "NAS100",
-                nas_m5,
-                now_ts,
-                nas_feed.spec.trade_tick_size,
-                int(self.cfg["strategy_liquidity"]["level_consolidate_ticks"]),
-                self.persisted_levels["NAS100"],
-            )
-            self._persist_sessions(nas_sessions)
-            self._persist_levels("NAS100", nas_levels)
-            self._persist_pivots("NAS100", "M5", detect_pivots(nas_m5, 2, 2, now_ts)[-30:])
-            self._persist_pivots("NAS100", "M15", detect_pivots(nas_m15, 2, 2, now_ts)[-20:])
+            nas_m5_close = nas_m5[-1].close_time if nas_m5 else 0
+            nas_m15_close = nas_m15[-1].close_time if nas_m15 else 0
+
+            cached_n = self._cached_sessions_levels.get("NAS100")
+            forming_ended_n = cached_n is not None and any(s.status == "FORMING" and now_ts >= s.end_utc for s in cached_n[1])
+            if cached_n is None or cached_n[0] != nas_m5_close or forming_ended_n:
+                nas_sessions, nas_levels = compute_sessions_and_liquidity(
+                    "NAS100",
+                    nas_m5,
+                    now_ts,
+                    nas_feed.spec.trade_tick_size,
+                    int(self.cfg["strategy_liquidity"]["level_consolidate_ticks"]),
+                    self.persisted_levels["NAS100"],
+                )
+                self._cached_sessions_levels["NAS100"] = (nas_m5_close, nas_sessions, nas_levels)
+                self._persist_sessions(nas_sessions)
+                self._persist_levels("NAS100", nas_levels)
+            else:
+                _, nas_sessions, nas_levels = cached_n
+
+            if nas_m5_close and self._last_persisted_bar.get(("NAS100", "M5")) != nas_m5_close:
+                self._persist_pivots("NAS100", "M5", detect_pivots(nas_m5, 2, 2, now_ts)[-30:])
+                self._last_persisted_bar[("NAS100", "M5")] = nas_m5_close
+            if nas_m15_close and self._last_persisted_bar.get(("NAS100", "M15")) != nas_m15_close:
+                self._persist_pivots("NAS100", "M15", detect_pivots(nas_m15, 2, 2, now_ts)[-20:])
+                self._last_persisted_bar[("NAS100", "M15")] = nas_m15_close
 
             or_state, orb_signals, orb_trs = self.orb_engine.process_closed_bars(
                 nas_m5, nas_m1, nas_levels, nas_feed.spec.trade_tick_size, now_ts, holiday_titles
             )
-            self._persist_opening_range(or_state)
-            self._persist_orb_setups_and_transitions(orb_trs)
+            or_sig = f"{or_state.or_id}:{or_state.status}:{or_state.bar_count}"
+            if or_sig != self._last_or_status_persisted:
+                self._persist_opening_range(or_state)
+                self._last_or_status_persisted = or_sig
+            if orb_trs:
+                self._persist_orb_setups_and_transitions(orb_trs)
 
             for sig in orb_signals:
                 self._handle_orb_signal(
@@ -362,9 +425,10 @@ class NanoLiquidityEngine:
                     now_ts=now_ts,
                 )
 
-            modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._build_orb_live_view(
-                nas_feed, nas_levels, or_state, news_block, weekly_statuses["NAS100"], budget_snap, now_ts
-            )
+            if not self.clock.is_virtual or self._cycle_count % 60 == 0 or orb_trs or orb_signals:
+                modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._build_orb_live_view(
+                    nas_feed, nas_levels, or_state, news_block, weekly_statuses["NAS100"], budget_snap, now_ts
+                )
         else:
             modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._unavailable_live_view(
                 ModalityId.NASDAQ_OPENING_RANGE.value, "NAS100", feeds.get("NAS100")
@@ -372,53 +436,57 @@ class NanoLiquidityEngine:
 
         # 7) Actualizar engine_state en SQLite
         engine_status = "BLOQUEADO" if lock_reason else ("PAUSADO" if effective_paused else "ACTIVO")
-        feed_health = {
-            sym: {
-                "feed_ok": f.feed_ok,
-                "quote_fresh": f.quote_fresh,
-                "market_open": f.market_open,
-                "reason": f.reason,
-                "bid": f.quote.bid if f.quote else None,
-                "ask": f.quote.ask if f.quote else None,
-                "spread_ticks": f.spread_ticks,
-                "quote_time_utc": int(f.quote.time_utc) if f.quote else None,
-                "gaps": f.data_gaps,
-                "weekly_close": {
-                    "block_new_entries": weekly_statuses[sym].block_new_entries,
-                    "force_close_active": weekly_statuses[sym].force_close_active,
-                    "reason": weekly_statuses[sym].reason,
-                    "source": weekly_statuses[sym].source,
+        if self.persist_live_state and (not self.clock.is_virtual or self._cycle_count % 60 == 0 or modality_live):
+            feed_health = {
+                sym: {
+                    "feed_ok": f.feed_ok,
+                    "quote_fresh": f.quote_fresh,
+                    "market_open": f.market_open,
+                    "reason": f.reason,
+                    "bid": f.quote.bid if f.quote else None,
+                    "ask": f.quote.ask if f.quote else None,
+                    "spread_ticks": f.spread_ticks,
+                    "quote_time_utc": int(f.quote.time_utc) if f.quote else None,
+                    "gaps": f.data_gaps,
+                    "weekly_close": {
+                        "block_new_entries": weekly_statuses[sym].block_new_entries,
+                        "force_close_active": weekly_statuses[sym].force_close_active,
+                        "reason": weekly_statuses[sym].reason,
+                        "source": weekly_statuses[sym].source,
+                    }
+                    if sym in weekly_statuses
+                    else {},
                 }
-                if sym in weekly_statuses
-                else {},
+                for sym, f in feeds.items()
             }
-            for sym, f in feeds.items()
-        }
 
-        with self.db.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                UPDATE engine_state SET
-                    status=?, operational_mode=?, account_key=?, account_mode=?, margin_mode=?,
-                    equity=?, balance=?, free_margin=?, lock_reason=?,
-                    feed_health_json=?, modality_states_json=?, heartbeat_utc=?
-                WHERE id=1
-                """,
-                (
-                    engine_status,
-                    self.cfg["operational_mode"],
-                    acct.account_key,
-                    "DEMO" if acct.trade_mode == 0 else f"NO_DEMO({acct.trade_mode})",
-                    acct.margin_mode,
-                    acct.equity,
-                    acct.balance,
-                    acct.margin_free,
-                    lock_reason,
-                    json.dumps(feed_health, ensure_ascii=False, default=str),
-                    json.dumps(modality_live, ensure_ascii=False, default=str),
-                    utc_iso_now(),
-                ),
-            )
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    """
+                    UPDATE engine_state SET
+                        status=?, operational_mode=?, account_key=?, account_mode=?, margin_mode=?,
+                        equity=?, balance=?, free_margin=?, lock_reason=?,
+                        feed_health_json=?, modality_states_json=?, heartbeat_utc=?
+                    WHERE id=1
+                    """,
+                    (
+                        engine_status,
+                        self.cfg["operational_mode"],
+                        acct.account_key,
+                        "DEMO" if acct.trade_mode == 0 else f"NO_DEMO({acct.trade_mode})",
+                        acct.margin_mode,
+                        acct.equity,
+                        acct.balance,
+                        acct.margin_free,
+                        lock_reason,
+                        json.dumps(feed_health, ensure_ascii=False, default=str),
+                        json.dumps(modality_live, ensure_ascii=False, default=str),
+                        self.clock.iso_now(),
+                    ),
+                )
+
+        if self.parity_recorder is not None:
+            self.parity_recorder.record_cycle(now_ts, feeds, self.gold_engine, self.orb_engine, self.db)
 
         budget_snap = self.budget_mgr.get_budget_snapshot(now_ts)
         return {"status": engine_status, "account": acct.account_key, "budget": budget_snap}
@@ -724,7 +792,7 @@ class NanoLiquidityEngine:
         payload: dict[str, Any],
         now_ts: int | None = None,
     ) -> None:
-        ts_val = datetime.fromtimestamp(now_ts, tz=UTC).isoformat() if now_ts is not None else utc_iso_now()
+        ts_val = datetime.fromtimestamp(now_ts, tz=UTC).isoformat() if now_ts is not None else self.clock.iso_now()
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
@@ -778,7 +846,7 @@ class NanoLiquidityEngine:
                         s.bar_count,
                         s.expected_bars,
                         1 if s.integrity_ok else 0,
-                        utc_iso_now(),
+                        self.clock.iso_now(),
                     ),
                 )
 
@@ -836,7 +904,7 @@ class NanoLiquidityEngine:
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    utc_iso_now(),
+                    self.clock.iso_now(),
                     symbol,
                     tf,
                     snap.bias.value,
@@ -869,7 +937,7 @@ class NanoLiquidityEngine:
                     or_state.bar_count,
                     or_state.missing_bars,
                     or_state.notes,
-                    utc_iso_now(),
+                    self.clock.iso_now(),
                 ),
             )
 
@@ -1143,9 +1211,10 @@ class NanoLiquidityEngine:
         self._running = False
         try:
             with self.db.transaction(immediate=True) as conn:
-                conn.execute("UPDATE engine_state SET status='DETENIDO', heartbeat_utc=? WHERE id=1", (utc_iso_now(),))
+                conn.execute("UPDATE engine_state SET status='DETENIDO', heartbeat_utc=? WHERE id=1", (self.clock.iso_now(),))
         except Exception:
             pass
+        self.db.close()
         self.gw.shutdown()
 
 
