@@ -588,6 +588,10 @@ class AccountingService:
         if explicit_code:
             return "LEVEL_ALREADY_CONSUMED" if explicit_code == "ALREADY_CONSUMED" else explicit_code
         txt = (reason or "").lower()
+        if "modalidad" in txt and "deshabilitada" in txt:
+            return "MODALITY_DISABLED"
+        if "precio limit" in txt and "ya cruzado" in txt:
+            return "LIMIT_PRICE_ALREADY_CROSSED"
         if "mecha" in txt:
             return "REJECTION_WICK_TOO_SMALL"
         if "nivel venc" in txt or "expiró" in txt and "nivel" in txt:
