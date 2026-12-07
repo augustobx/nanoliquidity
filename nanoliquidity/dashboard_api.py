@@ -42,6 +42,7 @@ from .models import CloseReason, ENGINE_VERSION, ModalityId
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
 from .parity import compute_code_manifest
 from .risk import RiskBudgetManager
+from .smc_core import analyze_smc_structure, build_causal_h4_bars, compute_dealing_range, detect_fvgs_in_bars, update_zone_lifecycle
 from .strategy_orb import NasdaqORBEngine
 from .time_utils import TIMEFRAME_SECONDS, TZ_ARG, UTC, arg_date_bounds
 
@@ -131,7 +132,7 @@ def create_app(
     accounting = AccountingService(db)
     exports = ExportService(db, get_cfg)
 
-    app = FastAPI(title="NanoLiquidity V1.0 Dashboard", docs_url=None, redoc_url=None)
+    app = FastAPI(title="NanoLiquidity V1.3.1 Dashboard", docs_url=None, redoc_url=None)
     app.state.cfg_file = cfg_file
     app.state.db = db
     app.state.gw_factory = gw_factory
@@ -367,6 +368,21 @@ def create_app(
     def api_open_positions(_sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
         return {"positions": build_live_payload()["open_positions"]}
 
+    @app.get("/api/orders")
+    def api_orders(
+        state: str = "",
+        limit: int = 100,
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        sql = "SELECT * FROM orders"
+        params: list[Any] = []
+        if state:
+            sql += " WHERE state = ?"
+            params.append(state)
+        sql += " ORDER BY rowid DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+        return {"orders": db.query_all(sql, tuple(params))}
+
     def _with_mt5(fn: Any) -> Any:
         gw: MT5Gateway = app.state.gw_factory() if app.state.gw_factory else RealMT5Gateway()
         if not gw.initialize():
@@ -451,7 +467,7 @@ def create_app(
     ) -> dict[str, Any]:
         if symbol not in ("XAUUSD", "NAS100"):
             raise HTTPException(status_code=400, detail="Instrumento no válido")
-        if timeframe not in ("M1", "M5", "M15", "H1"):
+        if timeframe not in ("M1", "M5", "M15", "H1", "H4"):
             raise HTTPException(status_code=400, detail="Temporalidad no válida")
 
         c = get_cfg()
@@ -522,18 +538,28 @@ def create_app(
         if not bars_payload:
             from .models import Bar as _Bar
 
-            df_wh = warehouse.load_bars_df(symbol, timeframe)
-            if len(df_wh) > 0:
-                tail = df_wh.tail(300)
-                seen_t = set()
-                for row in tail.itertuples(index=False):
-                    ot = int(row.open_time)
-                    if ot in seen_t:
-                        continue
-                    seen_t.add(ot)
-                    bars_payload.append({"time": ot, "open": float(row.open), "high": float(row.high), "low": float(row.low), "close": float(row.close)})
-                data_source = "HISTORIAL_PARQUET"
-                market_closed = True
+            if timeframe == "H4":
+                df_h1 = warehouse.load_bars_df(symbol, "H1").tail(1200)
+                if len(df_h1) > 0:
+                    h1_list = [_Bar(symbol, "H1", int(r.open_time), int(r.close_time), float(r.open), float(r.high), float(r.low), float(r.close), int(getattr(r, "tick_volume", 0)), int(getattr(r, "spread", 0))) for r in df_h1.itertuples(index=False)]
+                    h4_list = build_causal_h4_bars(h1_list, int(h1_list[-1].close_time))[-300:]
+                    bars_payload = [{"time": int(b.open_time), "open": b.open, "high": b.high, "low": b.low, "close": b.close} for b in h4_list]
+                    data_source = "HISTORIAL_PARQUET"
+                    market_closed = True
+            else:
+                df_wh = warehouse.load_bars_df(symbol, timeframe)
+                if len(df_wh) > 0:
+                    tail = df_wh.tail(300)
+                    seen_t = set()
+                    for row in tail.itertuples(index=False):
+                        ot = int(row.open_time)
+                        if ot in seen_t:
+                            continue
+                        seen_t.add(ot)
+                        bars_payload.append({"time": ot, "open": float(row.open), "high": float(row.high), "low": float(row.low), "close": float(row.close)})
+                    data_source = "HISTORIAL_PARQUET"
+                    market_closed = True
+            if bars_payload and data_source == "HISTORIAL_PARQUET":
                 if not market_status_message:
                     market_status_message = (
                         f"Mercado cerrado / terminal MT5 no disponible ({mt5_error or 'sin feed vivo'}) — "
@@ -543,7 +569,7 @@ def create_app(
                     m5_df = warehouse.load_bars_df(symbol, "M5").tail(900)
                     for r5 in m5_df.itertuples(index=False):
                         m5_bars_raw.append(_Bar(symbol, "M5", int(r5.open_time), int(r5.close_time), float(r5.open), float(r5.high), float(r5.low), float(r5.close), int(getattr(r5, "tick_volume", 0)), int(getattr(r5, "spread", 0))))
-            elif not market_status_message:
+            elif not bars_payload and not market_status_message:
                 market_status_message = mt5_error or f"Sin velas disponibles para {symbol} {timeframe}"
 
         # Niveles de liquidez válidos en el momento (sin niveles futuros en replay histórico!)
@@ -737,6 +763,29 @@ def create_app(
             else ""
         )
 
+        try:
+            smc_zones = db.query_all("SELECT * FROM smc_zones WHERE symbol = ? ORDER BY available_from_utc DESC LIMIT 40", (symbol,))
+            smc_events = db.query_all("SELECT * FROM smc_events WHERE symbol = ? ORDER BY confirmed_at_utc DESC LIMIT 40", (symbol,))
+            smc_orders = db.query_all("SELECT * FROM orders WHERE symbol = ? AND order_kind='LIMIT' ORDER BY rowid DESC LIMIT 20", (symbol,))
+        except Exception:
+            smc_zones, smc_events, smc_orders = [], [], []
+        dealing_range_ctx = None
+        if not smc_events and len(bars_payload) >= 12:
+            from .models import Bar as _BarSmc
+            tf_s2 = TIMEFRAME_SECONDS[timeframe]
+            s_bars = [_BarSmc(symbol, timeframe, int(b["time"]), int(b["time"]) + tf_s2, float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])) for b in bars_payload]
+            ref_smc_ts = s_bars[-1].close_time
+            s_ctx = analyze_smc_structure(s_bars, timeframe, ref_smc_ts)
+            smc_events = [e.to_dict() for e in s_ctx.events[-30:]]
+            dr_obj = compute_dealing_range(s_ctx, ref_smc_ts)
+            dealing_range_ctx = dr_obj.to_dict() if dr_obj else None
+            if not smc_zones and timeframe in ("M5", "M15", "H1"):
+                f_list = detect_fvgs_in_bars(s_bars, symbol, timeframe, ref_smc_ts, tick_size=tick_size_fallback)
+                for z in f_list:
+                    update_zone_lifecycle(z, s_bars, ref_smc_ts, tick_size=tick_size_fallback)
+                smc_zones = [z.to_dict() for z in f_list[-30:]]
+        h1_pivots = db.query_all("SELECT * FROM pivots WHERE symbol = ? AND timeframe = 'H1' ORDER BY bar_open_time DESC LIMIT 20", (symbol,))
+
         return {
             "symbol": symbol,
             "timeframe": timeframe,
@@ -751,6 +800,11 @@ def create_app(
             "sessions": sessions,
             "pivots": pivots,
             "m15_pivots": m15_pivots,
+            "h1_pivots": h1_pivots,
+            "smc_zones": smc_zones,
+            "smc_events": smc_events,
+            "smc_orders": smc_orders,
+            "dealing_range": dealing_range_ctx,
             "opening_ranges": ors,
             "setups": setups,
             "selected_setup": selected_setup,

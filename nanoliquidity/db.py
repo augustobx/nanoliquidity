@@ -494,6 +494,7 @@ class Database:
                     )
 
                 self._apply_v2_columns(conn, applied, now_iso)
+                self._apply_v3_columns(conn, applied, now_iso)
 
                 row = conn.execute("SELECT id FROM engine_state WHERE id=1").fetchone()
                 if row is None:
@@ -583,6 +584,95 @@ class Database:
         if 2 not in applied:
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_utc) VALUES(2, ?)",
+                (now_iso,),
+            )
+
+    @staticmethod
+    def _apply_v3_columns(conn: sqlite3.Connection, applied: set[int], now_iso: str) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS smc_zones (
+                zone_id TEXT PRIMARY KEY,
+                zone_kind TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                formed_at_utc INTEGER NOT NULL,
+                available_from_utc INTEGER NOT NULL,
+                expires_at_utc INTEGER NOT NULL,
+                zone_low REAL NOT NULL,
+                zone_high REAL NOT NULL,
+                midpoint REAL NOT NULL,
+                wick_low REAL,
+                wick_high REAL,
+                displacement_ratio REAL NOT NULL DEFAULT 0.0,
+                associated_break_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                first_touch_utc INTEGER,
+                mitigated_at_utc INTEGER,
+                invalidated_at_utc INTEGER,
+                expired_at_utc INTEGER,
+                invalidation_reason TEXT NOT NULL DEFAULT '',
+                updated_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_smc_zones_sym_status ON smc_zones(symbol, status, available_from_utc);
+
+            CREATE TABLE IF NOT EXISTS smc_events (
+                event_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                broken_swing_price REAL NOT NULL,
+                broken_swing_open_utc INTEGER NOT NULL,
+                break_bar_open_utc INTEGER NOT NULL,
+                confirmed_at_utc INTEGER NOT NULL,
+                break_close_price REAL NOT NULL,
+                displacement_ratio REAL NOT NULL DEFAULT 0.0,
+                is_displacement INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_smc_events_sym_tf ON smc_events(symbol, timeframe, confirmed_at_utc);
+            """
+        )
+        v3_specs: dict[str, list[tuple[str, str]]] = {
+            "liquidity_levels": [
+                ("liquidity_scope", "TEXT NOT NULL DEFAULT 'EXTERNAL'"),
+            ],
+            "orders": [
+                ("order_kind", "TEXT NOT NULL DEFAULT 'MARKET'"),
+                ("expiry_utc", "INTEGER"),
+                ("reservation_id", "TEXT NOT NULL DEFAULT ''"),
+                ("setup_id", "TEXT NOT NULL DEFAULT ''"),
+                ("cancel_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("fill_price", "REAL"),
+                ("fill_time_msc", "INTEGER"),
+                ("session_name", "TEXT NOT NULL DEFAULT ''"),
+                ("entry_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("context_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("engine_version", "TEXT NOT NULL DEFAULT '1.3.0'"),
+            ],
+            "positions": [
+                ("tp_method", "TEXT NOT NULL DEFAULT 'FIXED_4R'"),
+                ("order_ticket", "INTEGER"),
+                ("limit_emitted_utc", "INTEGER"),
+                ("target_liquidity_id", "TEXT NOT NULL DEFAULT ''"),
+                ("h4_bias", "TEXT NOT NULL DEFAULT ''"),
+                ("h1_bias", "TEXT NOT NULL DEFAULT ''"),
+                ("m15_bias", "TEXT NOT NULL DEFAULT ''"),
+            ],
+        }
+        for tbl, cols in v3_specs.items():
+            existing_cols = {
+                str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            }
+            for col_name, col_def in cols:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+        if 3 not in applied:
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_utc) VALUES(3, ?)",
                 (now_iso,),
             )
 

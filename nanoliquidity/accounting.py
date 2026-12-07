@@ -746,8 +746,15 @@ class AccountingService:
         transitions = db.query_all("SELECT * FROM setup_transitions ORDER BY id ASC")
         signals = db.query_all("SELECT * FROM signals ORDER BY rowid ASC")
         attempts = db.query_all("SELECT * FROM execution_attempts ORDER BY rowid ASC")
+        orders_rows = db.query_all("SELECT * FROM orders ORDER BY rowid ASC")
         positions = db.query_all("SELECT * FROM positions")
         ors = db.query_all("SELECT * FROM opening_ranges")
+        try:
+            smc_zones_rows = db.query_all("SELECT * FROM smc_zones")
+            smc_events_rows = db.query_all("SELECT * FROM smc_events")
+        except Exception:
+            smc_zones_rows = []
+            smc_events_rows = []
 
         setup_by_id = {str(s["setup_id"]): s for s in setups}
         sig_by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -861,6 +868,55 @@ class AccountingService:
 
         valid_or_days = sum(1 for r in ors if int(r.get("integrity_ok") or 0) == 1 and _date_ok_ts(r.get("start_utc"), None))
 
+        # Métricas dedicadas del embudo SMC V1.3 (separando setups únicos, órdenes limit y posiciones)
+        smc_setups = [s for s in filtered_setups if str(s.get("engine_type") or "") == "MOTOR_SMC"]
+        smc_setup_ids = {str(s["setup_id"]) for s in smc_setups}
+        smc_orders = [
+            o for o in orders_rows
+            if str(o.get("order_kind") or "") == "LIMIT"
+            and (not f_sym or str(o.get("symbol") or "").upper() == f_sym)
+            and (not f_mod or str(o.get("modality") or "") == f_mod)
+            and (not f_dir or str(o.get("direction") or "").upper() == f_dir)
+            and _date_ok_ts(None, o.get("created_utc"))
+            and (str(o.get("setup_id") or "") in smc_setup_ids or not (f_lvl or f_stype))
+        ]
+        smc_zones_flt = [
+            z for z in smc_zones_rows
+            if (not f_sym or str(z.get("symbol") or "").upper() == f_sym)
+            and (not f_dir or str(z.get("direction") or "").upper() == f_dir)
+            and _date_ok_ts(z.get("available_from_utc"), None)
+        ]
+        smc_ev_flt = [
+            e for e in smc_events_rows
+            if (not f_sym or str(e.get("symbol") or "").upper() == f_sym)
+            and (not f_dir or str(e.get("direction") or "").upper() == f_dir)
+            and _date_ok_ts(e.get("confirmed_at_utc"), None)
+        ]
+        smc_pos_closed = [p for p in closed_pos if str(p.get("modality") or "") in ("XAUUSD_SMC_REVERSAL", "XAUUSD_SMC_CONTINUATION", "NAS100_SMC_REVERSAL", "NAS100_SMC_CONTINUATION")]
+        smc_safety_closes = sum(
+            1 for p in smc_pos_closed
+            if str(p.get("close_reason") or "") not in (CloseReason.TP.value, CloseReason.SL.value)
+        )
+        smc_funnel = {
+            "sweeps_detected": sum(1 for sid in smc_setup_ids if "SWEEP_DETECTED" in tr_by_setup[sid]),
+            "bos_events": sum(1 for e in smc_ev_flt if str(e.get("kind")) == "BOS" and str(e.get("timeframe")) == "M5"),
+            "choch_events": sum(1 for e in smc_ev_flt if str(e.get("kind")) == "CHOCH" and str(e.get("timeframe")) == "M5"),
+            "mss_events": sum(1 for e in smc_ev_flt if str(e.get("kind")) == "MSS" and str(e.get("timeframe")) == "M5"),
+            "displacements": sum(1 for e in smc_ev_flt if int(e.get("is_displacement") or 0) == 1 and str(e.get("timeframe")) == "M5"),
+            "fvgs_valid": sum(1 for z in smc_zones_flt if str(z.get("zone_kind")) == "FVG"),
+            "obs_valid": sum(1 for z in smc_zones_flt if str(z.get("zone_kind")) == "OB"),
+            "setups_unique": len(smc_setups),
+            "orders_pending_total": len(smc_orders),
+            "orders_active_now": sum(1 for o in smc_orders if str(o.get("state")) == "PLACED"),
+            "orders_filled": sum(1 for o in smc_orders if str(o.get("state")) == "FILLED"),
+            "orders_expired": sum(1 for o in smc_orders if str(o.get("state")) == "EXPIRED"),
+            "orders_cancelled": sum(1 for o in smc_orders if str(o.get("state")) == "CANCELLED"),
+            "positions_closed": len(smc_pos_closed),
+            "tp": sum(1 for p in smc_pos_closed if str(p.get("close_reason") or "") == CloseReason.TP.value),
+            "sl": sum(1 for p in smc_pos_closed if str(p.get("close_reason") or "") == CloseReason.SL.value),
+            "safety_closes": smc_safety_closes,
+        }
+
         # Distribución de rechazos deduplicada por setup/evento
         rej_counts: dict[str, int] = defaultdict(int)
         rej_sources: dict[str, dict[str, int]] = defaultdict(lambda: {"setups": 0, "signals": 0, "execution": 0})
@@ -947,6 +1003,7 @@ class AccountingService:
                 "positions_closed": len(closed_pos),
                 "positions_won": len(win_pos),
             },
+            "smc_funnel": smc_funnel,
             "rejection_breakdown": rejection_breakdown,
             "recent_setups": [
                 {

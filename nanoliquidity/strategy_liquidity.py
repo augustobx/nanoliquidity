@@ -576,13 +576,15 @@ class LiquidityHunterEngine:
         triggered_dirs_this_bar: set[tuple[str, int]] = set()
 
         for lvl in ordered_levels:
+            if lvl.category not in cat_prio:
+                continue
             if lvl.status not in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED, LevelStatus.REACHED):
                 continue
             if lvl.level_id in self.consumed_level_ids:
                 continue
             if lvl.available_from_utc > m1.open_time:
                 continue
-            if lvl.expires_at_utc is not None and m1.open_time >= lvl.expires_at_utc:
+            if lvl.expires_at_utc is not None and m1.close_time >= lvl.expires_at_utc:
                 continue
             if self._has_active_setup_on_level(self.active_setups, lvl.level_id):
                 continue

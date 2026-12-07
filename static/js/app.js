@@ -1,4 +1,4 @@
-/* SPA Principal NanoLiquidity V1.2 — Visual NanoLabs Theme 2 */
+/* SPA Principal NanoLiquidity V1.3.1 — Visual NanoLabs Theme 2 */
 (function () {
   "use strict";
 
@@ -16,6 +16,10 @@
     GOLD_LIQUIDITY_TREND: "V1 · Gold Liquidity Trend",
     GOLD_LIQUIDITY_FREE: "V2 · Gold Liquidity Free",
     NASDAQ_OPENING_RANGE: "V3 · NASDAQ Opening Range",
+    XAUUSD_SMC_REVERSAL: "SMC · XAUUSD Reversal (ICT 2022)",
+    XAUUSD_SMC_CONTINUATION: "SMC · XAUUSD Continuation (BOS+OB+FVG)",
+    NAS100_SMC_REVERSAL: "SMC · NAS100 Reversal (ICT 2022)",
+    NAS100_SMC_CONTINUATION: "SMC · NAS100 Continuation (BOS+OB+FVG)",
   };
 
   const state = {
@@ -27,8 +31,12 @@
     live: null,
     wsConnected: false,
     ws: null,
-    chartParams: { symbol: "XAUUSD", timeframe: "M5", modality: "GOLD_LIQUIDITY_TREND", trade_id: "" },
-    chartOverlays: { levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true },
+    chartParams: { symbol: "XAUUSD", timeframe: "M5", modality: "XAUUSD_SMC_REVERSAL", trade_id: "" },
+    chartOverlays: {
+      levels: true, m15Swings: true, eqZones: true, consumedLevels: false,
+      sessions: true, orb: true, pivots: true, setups: true,
+      smcStructure: true, smcFvg: true, smcOb: true, smcPremiumDiscount: true, smcOrders: true
+    },
     chartData: null,
     historyParams: { preset: "today", from: "", to: "", symbol: "", modality: "", direction: "", session_name: "", result_filter: "" },
     historyData: null,
@@ -59,6 +67,10 @@
       v1: true,
       v2: true,
       v3: true,
+      smc_xau_rev: true,
+      smc_xau_cont: true,
+      smc_nas_rev: true,
+      smc_nas_cont: true,
       initial_capital_usd: 10000,
       risk_per_trade_usd: 25,
       daily_budget_usd: 100,
@@ -68,7 +80,7 @@
       extra_slippage_ticks: 0,
       use_ticks_if_available: true,
       apply_news_filter: true,
-      note: "Corrida V1.2 TP fijo 4R · V1+V2+V3 alta fidelidad",
+      note: "Corrida V1.3 Experimental (SMC/ICT + histórico V1.2)",
     },
     modal: null,
     loginError: "",
@@ -260,7 +272,7 @@
         <div class="nl-login-brand-col">
           <div class="nl-login-area">
             <span class="nl-login-area-dot"></span>
-            <span>NanoLiquidity V1.2 · Trading Algorítmico Cuantitativo</span>
+            <span>NanoLiquidity V1.3.1 · Trading Algorítmico Cuantitativo</span>
           </div>
           <div id="nl-login-hero" class="nl-login-hero">
             <h1 class="nl-login-title">NanoLiquidity</h1>
@@ -285,7 +297,7 @@
                 </svg>
               </div>
               <div>
-                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.2"}</h2>
+                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.3.1"}</h2>
                 <p class="desc">${isSetup ? "Defina su usuario y contraseña de operador local para proteger el panel." : "Panel de Control Financiero y Auditoría · Tema Claro"}</p>
               </div>
             </div>
@@ -387,7 +399,7 @@
               </div>
             </div>
             <div class="bh-brand-text">
-              <span class="bh-brand-name">NanoLiquidity V1.2</span>
+              <span class="bh-brand-name">NanoLiquidity V1.3.1</span>
               <span class="bh-brand-sub">Pepperstone DEMO · XAUUSD &amp; NAS100</span>
             </div>
           </a>
@@ -571,25 +583,41 @@
           </div>
         </div>
         <div class="nl-grid-3">
-          ${["GOLD_LIQUIDITY_TREND", "GOLD_LIQUIDITY_FREE", "NASDAQ_OPENING_RANGE"]
+          ${Object.keys(MODALITY_LABELS)
+            .filter((id) => id in mods || id.startsWith("GOLD_") || id.startsWith("NASDAQ_") || id.includes("_SMC_"))
             .map((id) => {
               const m = mods[id] || {};
               const setup = m.current_setup;
               const lvls = m.relevant_levels || [];
+              const pendOrd = m.pending_limit_order;
+              const openPos = m.open_position;
+              const chk = m.checklist || [];
+              const stTone = m.state === "POSITION_OPEN" ? "success" : (m.state === "PENDING_LIMIT_EMITTED" ? "warning" : "brand");
               return `
                 <div class="nl-card">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                    <h3 style="margin:0">${esc(MODALITY_LABELS[id])}</h3>
-                    ${chip(m.state || "SIN_DATOS", "brand")}
+                    <h3 style="margin:0;font-size:15px;">${esc(MODALITY_LABELS[id])}</h3>
+                    ${chip(m.state || "ESPERANDO", stTone)}
                   </div>
                   <div class="nl-narrative-box">${esc(m.narrative || "Esperando evaluación del motor.")}</div>
                   <dl class="nl-kv">
                     <div class="nl-kv-item"><dt>Instrumento</dt><dd>${esc(m.symbol || "—")}</dd></div>
                     <div class="nl-kv-item"><dt>Presupuesto Disp.</dt><dd class="mono">${fmtUsd(m.budget_remaining_usd)}</dd></div>
+                    ${m.h4_context ? `<div class="nl-kv-item"><dt>Estructura H4</dt><dd>${esc(m.h4_context.bias)}</dd></div>` : ""}
                     ${m.h1_context ? `<div class="nl-kv-item"><dt>Estructura H1</dt><dd>${esc(m.h1_context.bias)}</dd></div>` : ""}
                     ${m.m15_context ? `<div class="nl-kv-item"><dt>Contexto M15</dt><dd>${esc(m.m15_context.bias)}</dd></div>` : ""}
+                    ${m.dealing_range ? `<div class="nl-kv-item"><dt>Dealing Range Eq 50%</dt><dd class="mono">${m.dealing_range.equilibrium} (${m.dealing_range.direction_context})</dd></div>` : ""}
                     ${m.opening_range ? `<div class="nl-kv-item"><dt>Opening Range NY</dt><dd class="mono">${m.opening_range.or_low != null ? m.opening_range.or_low + " - " + m.opening_range.or_high : m.opening_range.status}</dd></div>` : ""}
                   </dl>
+                  ${pendOrd ? `<div style="margin-top:10px;padding:8px 10px;background:var(--bg-warning-subtlest);border:1px solid #F59E0B;border-radius:8px;font-size:12px;">
+                    <strong>ORDEN PENDIENTE (NO EJECUTADA AÚN):</strong> #${pendOrd.order_ticket} · ${esc(pendOrd.direction)} LIMIT @ <span class="mono">${pendOrd.requested_price}</span> · SL <span class="mono">${pendOrd.sl_price}</span> · TP <span class="mono">${pendOrd.tp_price}</span>
+                  </div>` : ""}
+                  ${openPos ? `<div style="margin-top:10px;padding:8px 10px;background:var(--bg-success-subtlest);border:1px solid #10B981;border-radius:8px;font-size:12px;">
+                    <strong>POSICIÓN EJECUTADA:</strong> #${openPos.position_id} · ${esc(openPos.direction)} @ <span class="mono">${openPos.entry_price}</span> · SL <span class="mono">${openPos.sl_current}</span> · TP <span class="mono">${openPos.tp_current}</span>
+                  </div>` : ""}
+                  ${chk.length ? `<ul style="margin:10px 0 0;padding-left:18px;font-size:12px;color:var(--text-default);">
+                    ${chk.map((c) => `<li><strong>${c.ok ? "✓" : "○"} ${esc(c.step)}:</strong> ${esc(c.detail)}</li>`).join("")}
+                  </ul>` : ""}
                   ${
                     setup
                       ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle);font-size:12.5px;">
@@ -604,7 +632,7 @@
                   <div style="margin-top:12px;">
                     <div style="font-size:12px;font-weight:600;color:var(--text-subtle);margin-bottom:6px;">Niveles disponibles (${lvls.length})</div>
                     <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                      ${lvls.slice(0, 8).map((l) => chip((l.merged_labels || [l.level_type]).join("/") + ": " + l.price, l.direction_side === "HIGH" ? "danger" : "info")).join("") || '<span style="font-size:12px;color:var(--text-muted)">Sin niveles disponibles</span>'}
+                      ${lvls.slice(0, 6).map((l) => chip((l.merged_labels || [l.level_type]).join("/") + ": " + l.price, l.direction_side === "HIGH" ? "danger" : "info")).join("") || '<span style="font-size:12px;color:var(--text-muted)">Sin niveles disponibles</span>'}
                     </div>
                   </div>
                 </div>
@@ -634,7 +662,7 @@
               <option value="NAS100" ${p.symbol === "NAS100" ? "selected" : ""}>NAS100</option>
             </select>
             <select id="ch-tf" class="nl-select">
-              ${["M1", "M5", "M15", "H1"].map((tf) => `<option value="${tf}" ${p.timeframe === tf ? "selected" : ""}>${tf}</option>`).join("")}
+              ${["M1", "M5", "M15", "H1", "H4"].map((tf) => `<option value="${tf}" ${p.timeframe === tf ? "selected" : ""}>${tf}</option>`).join("")}
             </select>
             <select id="ch-mod" class="nl-select">
               ${Object.entries(MODALITY_LABELS).map(([k, lbl]) => `<option value="${k}" ${p.modality === k ? "selected" : ""}>${lbl}</option>`).join("")}
@@ -656,6 +684,11 @@
             <label><input type="checkbox" class="ch-ov" data-ov="orb" ${ov.orb ? "checked" : ""}/> Opening Range NAS100</label>
             <label><input type="checkbox" class="ch-ov" data-ov="pivots" ${ov.pivots ? "checked" : ""}/> Pivotes 2+2</label>
             <label><input type="checkbox" class="ch-ov" data-ov="setups" ${ov.setups ? "checked" : ""}/> Barridos / Rechazos / ORB</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="smcStructure" ${ov.smcStructure ? "checked" : ""}/> Estructura SMC (BOS/CHoCH/MSS/HH-LL)</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="smcFvg" ${ov.smcFvg ? "checked" : ""}/> FVG SMC</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="smcOb" ${ov.smcOb ? "checked" : ""}/> Order Blocks SMC</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="smcPremiumDiscount" ${ov.smcPremiumDiscount ? "checked" : ""}/> Premium / Discount / OTE</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="smcOrders" ${ov.smcOrders ? "checked" : ""}/> Órdenes Limit SMC</label>
           </div>
           ${cd && cd.market_status_message ? `<div class="bh-alert ${cd.market_closed ? "bh-alert--warning" : "bh-alert--info"}" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><span><strong>${cd.market_closed ? "Mercado cerrado" : "En tiempo real"} (${esc(cd.data_source || "MT5")}):</strong> ${esc(cd.market_status_message)}</span><span class="mono" style="font-size:12px;">Última vela: ${esc(cd.last_bar_arg || "—")} · ${(cd.bars || []).length} velas</span></div>` : ""}
           <div id="nl-main-chart" class="nl-chart-box"></div>
@@ -856,8 +889,8 @@
         </div>
         <form id="cfg-form" class="nl-card">
           <h3>Modalidades Operativas</h3>
-          <div class="nl-toolbar" style="margin-bottom:18px;">
-            ${Object.entries(MODALITY_LABELS).map(([k, l]) => `<label><input type="checkbox" id="cfg-mod-${k}" ${c.modalities[k].enabled ? "checked" : ""}/> ${l} (Magic ${c.modalities[k].magic})</label>`).join("")}
+          <div class="nl-toolbar" style="margin-bottom:18px;flex-wrap:wrap;">
+            ${Object.entries(MODALITY_LABELS).filter(([k]) => Boolean(c.modalities[k])).map(([k, l]) => `<label><input type="checkbox" id="cfg-mod-${k}" ${c.modalities[k].enabled ? "checked" : ""}/> ${l} (Magic ${c.modalities[k].magic})</label>`).join("")}
           </div>
           <h3>Gestión de Riesgo</h3>
           <div class="nl-form-grid" style="margin-bottom:18px;">
@@ -981,11 +1014,12 @@
         <div class="nl-card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:12px;">
             <div>
-              <h3>Almacén Histórico y Cobertura Verificada</h3>
+              <h3>Almacén Histórico, Cobertura Nominal y Verificabilidad Efectiva</h3>
               <p style="font-size:13px;color:var(--text-subtle);">
-                Alta fidelidad conjunta (velas + ticks + calendario): ${jhf.available ? `<strong>${esc(jhf.start_iso)} → ${esc(jhf.end_iso)} (${jhf.days} días)</strong>` : chip(esc(jhf.reason || "Sin descarga aún"), "warning")}
-                &nbsp;|&nbsp; M1 conjunto: ${jm1.available ? `<strong>${esc(jm1.start_iso)} → ${esc(jm1.end_iso)} (${jm1.days} días)</strong>` : chip(esc(jm1.reason || "Sin descarga aún"), "neutral")}
+                Alta fidelidad conjunta (nominal): ${jhf.available ? `<strong>${esc(jhf.start_iso)} → ${esc(jhf.end_iso)} (${jhf.days} días)</strong> ${chip(jhf.effectively_verifiable ? "Continua Verificada" : "Nominal con Discontinuidades", jhf.effectively_verifiable ? "success" : "warning")}` : chip(esc(jhf.reason || "Sin descarga aún"), "warning")}
+                &nbsp;|&nbsp; M1 conjunto: ${jm1.available ? `<strong>${esc(jm1.start_iso)} → ${esc(jm1.end_iso)} (${jm1.days} días)</strong> ${chip(jm1.effectively_verifiable ? "Continua Verificada" : "Nominal con Huecos", jm1.effectively_verifiable ? "success" : "warning")}` : chip(esc(jm1.reason || "Sin descarga aún"), "neutral")}
               </p>
+              ${jhf.available && !jhf.effectively_verifiable ? `<p style="font-size:12px;color:var(--warning);margin-top:4px;">${esc(jhf.reason)}</p>` : ""}
             </div>
             <div class="nl-toolbar">
               <button id="bt-dl-start" class="bh-btn bh-btn-primary bh-btn-small" ${dl?.running ? "disabled" : ""}>${dl?.running ? "Descargando..." : "Descargar / Actualizar historial MT5"}</button>
@@ -1022,15 +1056,21 @@
             <div class="nl-form-group"><label>Capital inicial (USD)</label><input id="bt-cap" type="number" step="100" class="nl-input" value="${f.initial_capital_usd}"/></div>
             <div class="nl-form-group"><label>Riesgo por operación (USD)</label><input id="bt-risk" type="number" step="1" class="nl-input" value="${f.risk_per_trade_usd}"/></div>
             <div class="nl-form-group"><label>Presupuesto diario (USD)</label><input id="bt-budget" type="number" step="1" class="nl-input" value="${f.daily_budget_usd}"/></div>
-            <div class="nl-form-group"><label>RR mínimo neto</label><input id="bt-rr" type="number" step="0.5" min="4" class="nl-input" value="${f.min_rr}"/></div>
+            <div class="nl-form-group"><label>RR mínimo neto (SMC>=2 / V1.2>=4)</label><input id="bt-rr" type="number" step="0.5" min="2" class="nl-input" value="${f.min_rr}"/></div>
             <div class="nl-form-group"><label>Latencia extra (ms)</label><input id="bt-lat" type="number" min="0" class="nl-input" value="${f.latency_ms}"/></div>
             <div class="nl-form-group"><label>Slippage adicional (ticks)</label><input id="bt-slip" type="number" min="0" class="nl-input" value="${f.extra_slippage_ticks}"/></div>
-            <div class="nl-form-group"><label>Nota de auditoría</label><input id="bt-note" type="text" class="nl-input" value="${esc(f.note)}" placeholder="Ej: Corrida V1+V2+V3 alta fidelidad"/></div>
+            <div class="nl-form-group"><label>Nota de auditoría</label><input id="bt-note" type="text" class="nl-input" value="${esc(f.note)}" placeholder="Ej: Corrida V1.3 SMC/ICT o V1.2"/></div>
           </div>
-          <div class="nl-toolbar" style="margin-bottom:14px;">
+          <div class="nl-toolbar" style="margin-bottom:8px;flex-wrap:wrap;">
             <label><input type="checkbox" id="bt-m-v1" ${f.v1 ? "checked" : ""}/> V1 Gold Trend</label>
             <label><input type="checkbox" id="bt-m-v2" ${f.v2 ? "checked" : ""}/> V2 Gold Free</label>
             <label><input type="checkbox" id="bt-m-v3" ${f.v3 ? "checked" : ""}/> V3 NAS100 ORB</label>
+            <label><input type="checkbox" id="bt-m-smc-xau-rev" ${f.smc_xau_rev ? "checked" : ""}/> SMC XAU Reversal (ICT 2022)</label>
+            <label><input type="checkbox" id="bt-m-smc-xau-cont" ${f.smc_xau_cont ? "checked" : ""}/> SMC XAU Continuation (BOS+OB+FVG)</label>
+            <label><input type="checkbox" id="bt-m-smc-nas-rev" ${f.smc_nas_rev ? "checked" : ""}/> SMC NAS Reversal (ICT 2022)</label>
+            <label><input type="checkbox" id="bt-m-smc-nas-cont" ${f.smc_nas_cont ? "checked" : ""}/> SMC NAS Continuation (BOS+OB+FVG)</label>
+          </div>
+          <div class="nl-toolbar" style="margin-bottom:14px;">
             <label><input type="checkbox" id="bt-ticks" ${f.use_ticks_if_available ? "checked" : ""}/> Usar ticks Bid/Ask reales</label>
             <label><input type="checkbox" id="bt-news" ${f.apply_news_filter ? "checked" : ""}/> Filtro calendario económico</label>
           </div>
@@ -1082,6 +1122,8 @@
           const eFunnel = funnel.events_funnel || {};
           const gFunnel = funnel.gold_funnel || {};
           const nFunnel = funnel.nasdaq_funnel || {};
+          const smcFunnel = funnel.smc_funnel || {};
+          const ordersSum = rep.orders_summary || {};
           const ff = state.btFunnelFilter || {};
           const renderBdRows = (obj) => Object.entries(obj || {}).map(([k, v]) => `<tr><td><strong>${esc(k)}</strong></td><td class="mono">${v.closed_count}</td><td class="mono">${v.win_rate_pct != null ? v.win_rate_pct + "%" : "N/D"}</td><td class="mono">${v.profit_factor != null ? v.profit_factor : "N/D"}</td><td class="mono ${v.net_positions_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(v.net_positions_usd)}</td><td class="mono">${v.cumulative_r}R</td></tr>`).join("") || '<tr><td colspan="6">Sin operaciones en esta dimensión.</td></tr>';
           return `
@@ -1090,13 +1132,17 @@
               <div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <h3 style="margin:0;">Informe Detallado: ${esc(sum.run_id)}</h3>
-                  ${chip("Motor V" + engVer, engVer.startsWith("1.2") ? "brand" : engVer.startsWith("1.1") ? "info" : "neutral")}
+                  ${chip("Motor V" + engVer, engVer.startsWith("1.3") ? "brand" : engVer.startsWith("1.2") ? "info" : "neutral")}
                   ${sum.tp_method ? chip(sum.tp_method === "FIXED_4R" ? "TP Fijo 4R Neto" : sum.tp_method, "success") : ""}
+                  ${sum.simulation_fidelity ? chip(sum.simulation_fidelity, "info") : ""}
                 </div>
                 <p style="font-size:13px;color:var(--text-subtle);margin-top:4px;">Período: ${esc(sum.start_arg)} → ${esc(sum.end_arg)} · Verificadas ticks: <strong>${sum.verified_trades}</strong> · No verificables: <strong>${sum.unverifiable_trades}</strong> · Discontinuidades: ${sum.discontinuity_count}</p>
+                ${sum.data_exposure_note ? `<p style="font-size:12px;color:var(--text-subtle);margin-top:2px;">${esc(sum.data_exposure_note)} · Órdenes pendientes: emitidas=${ordersSum.total_limit_orders || 0}, ejecutadas=${ordersSum.filled || 0}, expiradas=${ordersSum.expired || 0}, canceladas=${ordersSum.cancelled || 0}</p>` : ""}
               </div>
               <div class="nl-toolbar">
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/trades">CSV Ops</a>
+                <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/orders">CSV Órdenes</a>
+                <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/smc_zones">CSV Zonas SMC</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/daily">CSV Días</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/monthly">CSV Meses</a>
                 <a class="bh-btn bh-btn-secondary bh-btn-small" href="/api/backtest/runs/${esc(sum.run_id)}/export/transitions">CSV Transiciones</a>
@@ -1219,7 +1265,7 @@
                     <button id="bt-nav-prev" class="bh-btn bh-btn-secondary bh-btn-small" ${tc.prev_position_id ? `data-pid="${tc.prev_position_id}"` : "disabled"}>← Anterior</button>
                     <button id="bt-nav-next" class="bh-btn bh-btn-secondary bh-btn-small" ${tc.next_position_id ? `data-pid="${tc.next_position_id}"` : "disabled"}>Siguiente →</button>
                     <select id="bt-chart-tf" class="nl-select">
-                      ${["M1", "M5", "M15", "H1"].map((tf) => `<option value="${tf}" ${state.btTradeChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
+                      ${["M1", "M5", "M15", "H1", "H4"].map((tf) => `<option value="${tf}" ${state.btTradeChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
                     </select>
                     <button id="bt-replay-dl-img" class="bh-btn bh-btn-primary bh-btn-small" data-pid="${esc(tr.position_id)}">Descargar imagen (M15 + M1)</button>
                   </div>
@@ -1265,14 +1311,31 @@
             <h4>Embudo Estratégico y Códigos de Rechazo</h4>
             <div class="nl-toolbar" style="margin-bottom:10px;flex-wrap:wrap;">
               <select id="bt-f-sym" class="nl-select"><option value="">Símbolo (Todos)</option><option value="XAUUSD" ${ff.symbol === "XAUUSD" ? "selected" : ""}>XAUUSD</option><option value="NAS100" ${ff.symbol === "NAS100" ? "selected" : ""}>NAS100</option></select>
-              <select id="bt-f-mod" class="nl-select"><option value="">Modalidad (Todas)</option><option value="GOLD_LIQUIDITY_TREND" ${ff.modality === "GOLD_LIQUIDITY_TREND" ? "selected" : ""}>V1 Gold Trend</option><option value="GOLD_LIQUIDITY_FREE" ${ff.modality === "GOLD_LIQUIDITY_FREE" ? "selected" : ""}>V2 Gold Free</option><option value="NASDAQ_OPENING_RANGE" ${ff.modality === "NASDAQ_OPENING_RANGE" ? "selected" : ""}>V3 NAS100 ORB</option></select>
+              <select id="bt-f-mod" class="nl-select">
+                <option value="">Modalidad (Todas)</option>
+                <option value="XAUUSD_SMC_REVERSAL" ${ff.modality === "XAUUSD_SMC_REVERSAL" ? "selected" : ""}>SMC · XAU Reversal</option>
+                <option value="XAUUSD_SMC_CONTINUATION" ${ff.modality === "XAUUSD_SMC_CONTINUATION" ? "selected" : ""}>SMC · XAU Continuation</option>
+                <option value="NAS100_SMC_REVERSAL" ${ff.modality === "NAS100_SMC_REVERSAL" ? "selected" : ""}>SMC · NAS Reversal</option>
+                <option value="NAS100_SMC_CONTINUATION" ${ff.modality === "NAS100_SMC_CONTINUATION" ? "selected" : ""}>SMC · NAS Continuation</option>
+                <option value="GOLD_LIQUIDITY_TREND" ${ff.modality === "GOLD_LIQUIDITY_TREND" ? "selected" : ""}>V1 Gold Trend</option>
+                <option value="GOLD_LIQUIDITY_FREE" ${ff.modality === "GOLD_LIQUIDITY_FREE" ? "selected" : ""}>V2 Gold Free</option>
+                <option value="NASDAQ_OPENING_RANGE" ${ff.modality === "NASDAQ_OPENING_RANGE" ? "selected" : ""}>V3 NAS100 ORB</option>
+              </select>
               <select id="bt-f-dir" class="nl-select"><option value="">Dirección</option><option value="BUY" ${ff.direction === "BUY" ? "selected" : ""}>BUY</option><option value="SELL" ${ff.direction === "SELL" ? "selected" : ""}>SELL</option></select>
-              <select id="bt-f-stype" class="nl-select"><option value="">Tipo Setup (Todos)</option><option value="LIQUIDITY_SWEEP" ${ff.setup_type === "LIQUIDITY_SWEEP" ? "selected" : ""}>Barrido M1</option><option value="LIQUIDITY_REJECTION" ${ff.setup_type === "LIQUIDITY_REJECTION" ? "selected" : ""}>Rechazo M1</option><option value="ORB_BREAKOUT" ${ff.setup_type === "ORB_BREAKOUT" ? "selected" : ""}>Ruptura ORB</option></select>
-              <input id="bt-f-rej" class="nl-input" style="max-width:200px;" placeholder="Código rechazo (ej. RR_BELOW_4)" value="${esc(ff.rejection_code || "")}"/>
+              <select id="bt-f-stype" class="nl-select">
+                <option value="">Tipo Setup (Todos)</option>
+                <option value="SMC_REVERSAL_ICT2022" ${ff.setup_type === "SMC_REVERSAL_ICT2022" ? "selected" : ""}>SMC Reversal ICT 2022</option>
+                <option value="SMC_CONTINUATION_BOS_OB_FVG" ${ff.setup_type === "SMC_CONTINUATION_BOS_OB_FVG" ? "selected" : ""}>SMC Continuation BOS+OB+FVG</option>
+                <option value="LIQUIDITY_SWEEP" ${ff.setup_type === "LIQUIDITY_SWEEP" ? "selected" : ""}>Barrido M1</option>
+                <option value="LIQUIDITY_REJECTION" ${ff.setup_type === "LIQUIDITY_REJECTION" ? "selected" : ""}>Rechazo M1</option>
+                <option value="ORB_BREAKOUT" ${ff.setup_type === "ORB_BREAKOUT" ? "selected" : ""}>Ruptura ORB</option>
+              </select>
+              <input id="bt-f-rej" class="nl-input" style="max-width:200px;" placeholder="Código rechazo (ej. RR_BELOW_2)" value="${esc(ff.rejection_code || "")}"/>
               <label style="font-size:12.5px;"><input type="checkbox" id="bt-f-warmup" ${ff.include_warmup ? "checked" : ""}/> Incluir calentamiento</label>
               <button id="bt-f-apply" class="bh-btn bh-btn-secondary bh-btn-small">Filtrar embudo</button>
             </div>
             <div class="nl-kpi-grid" style="margin-bottom:12px;">
+              <div class="nl-kpi"><div class="nl-kpi-label">Embudo SMC V1.3 (ICT 2022 + BOS/OB/FVG)</div><div class="nl-kpi-value mono">${smcFunnel.setups_unique || 0} setups → ${smcFunnel.orders_filled || 0} llenas / ${smcFunnel.orders_pending_total || 0} límit</div><div class="nl-kpi-sub">Barridos: ${smcFunnel.sweeps_detected || 0} · BOS: ${smcFunnel.bos_events || 0} · MSS: ${smcFunnel.mss_events || 0} · Despl.: ${smcFunnel.displacements || 0} · FVG/OB: ${smcFunnel.fvgs_valid || 0}/${smcFunnel.obs_valid || 0} · Act/Exp/Canc: ${smcFunnel.orders_active_now || 0}/${smcFunnel.orders_expired || 0}/${smcFunnel.orders_cancelled || 0} · TP/SL/Seg: ${smcFunnel.tp || 0}/${smcFunnel.sl || 0}/${smcFunnel.safety_closes || 0}</div></div>
               <div class="nl-kpi"><div class="nl-kpi-label">Embudo Oro (V1 + V2)</div><div class="nl-kpi-value mono">${gFunnel.confirmations_m1 || 0} conf. → ${gFunnel.trades_closed || 0} ops</div><div class="nl-kpi-sub">Niveles: ${gFunnel.levels_available || 0} · Barridos: ${gFunnel.sweeps_detected || 0} · Rechazos: ${gFunnel.rejections_detected || 0} · TP/SL: ${gFunnel.tp || 0}/${gFunnel.sl || 0}</div></div>
               <div class="nl-kpi"><div class="nl-kpi-label">Embudo NASDAQ ORB (V3)</div><div class="nl-kpi-value mono">${nFunnel.orb_breakouts || 0} rupt. → ${nFunnel.trades_closed || 0} ops</div><div class="nl-kpi-sub">OR Válidos: ${nFunnel.valid_or_days || 0} · Retests: ${nFunnel.retests_detected || 0} · Conf.: ${nFunnel.confirmations || 0} · TP/SL: ${nFunnel.tp || 0}/${nFunnel.sl || 0}</div></div>
               <div class="nl-kpi"><div class="nl-kpi-label">Setups Únicos &amp; Señales</div><div class="nl-kpi-value mono">${uFunnel.setups_total || 0} → ${uFunnel.setups_executed || 0} ejec.</div><div class="nl-kpi-sub">Aprobadas: ${eFunnel.signals_accepted || 0} · Rechazadas: ${eFunnel.signals_rejected || 0} · Calentamiento: ${funnel.warmup_excluded ? "Excluido" : "Incluido"}</div></div>
@@ -1307,7 +1370,7 @@
                   </div>
                   <div class="nl-toolbar">
                     <select id="bt-setup-chart-tf" class="nl-select">
-                      ${["M1", "M5", "M15"].map((tf) => `<option value="${tf}" ${state.btSetupChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
+                      ${["M1", "M5", "M15", "H1", "H4"].map((tf) => `<option value="${tf}" ${state.btSetupChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
                     </select>
                     <button id="bt-close-setup-chart" class="bh-btn bh-btn-secondary bh-btn-small">Cerrar gráfico</button>
                   </div>
@@ -1534,12 +1597,13 @@
     if (state.screen === "settings") {
       document.getElementById("cfg-form")?.addEventListener("submit", async (e) => {
         e.preventDefault();
+        const modPatch = {};
+        document.querySelectorAll('[id^="cfg-mod-"]').forEach((cb) => {
+          const mk = cb.id.replace("cfg-mod-", "");
+          if (mk) modPatch[mk] = { enabled: cb.checked };
+        });
         const patch = {
-          modalities: {
-            GOLD_LIQUIDITY_TREND: { enabled: document.getElementById("cfg-mod-GOLD_LIQUIDITY_TREND").checked },
-            GOLD_LIQUIDITY_FREE: { enabled: document.getElementById("cfg-mod-GOLD_LIQUIDITY_FREE").checked },
-            NASDAQ_OPENING_RANGE: { enabled: document.getElementById("cfg-mod-NASDAQ_OPENING_RANGE").checked },
-          },
+          modalities: modPatch,
           risk: {
             max_risk_per_trade_usd: Number(document.getElementById("cfg-risk-trade").value),
             daily_loss_budget_usd: Number(document.getElementById("cfg-risk-daily").value),
@@ -1633,12 +1697,20 @@
         f.v1 = document.getElementById("bt-m-v1").checked;
         f.v2 = document.getElementById("bt-m-v2").checked;
         f.v3 = document.getElementById("bt-m-v3").checked;
+        f.smc_xau_rev = Boolean(document.getElementById("bt-m-smc-xau-rev")?.checked);
+        f.smc_xau_cont = Boolean(document.getElementById("bt-m-smc-xau-cont")?.checked);
+        f.smc_nas_rev = Boolean(document.getElementById("bt-m-smc-nas-rev")?.checked);
+        f.smc_nas_cont = Boolean(document.getElementById("bt-m-smc-nas-cont")?.checked);
         f.use_ticks_if_available = document.getElementById("bt-ticks").checked;
         f.apply_news_filter = document.getElementById("bt-news").checked;
         const modalities = [];
         if (f.v1) modalities.push("GOLD_LIQUIDITY_TREND");
         if (f.v2) modalities.push("GOLD_LIQUIDITY_FREE");
         if (f.v3) modalities.push("NASDAQ_OPENING_RANGE");
+        if (f.smc_xau_rev) modalities.push("XAUUSD_SMC_REVERSAL");
+        if (f.smc_xau_cont) modalities.push("XAUUSD_SMC_CONTINUATION");
+        if (f.smc_nas_rev) modalities.push("NAS100_SMC_REVERSAL");
+        if (f.smc_nas_cont) modalities.push("NAS100_SMC_CONTINUATION");
         try {
           const res = await api("/api/backtest/runs/start", {
             method: "POST",
@@ -1819,10 +1891,10 @@
       window.renderDrawdownCurve("bt-dd-curve", state.btReport.drawdown_curve);
     }
     if (state.btTradeChart && window.renderFinancialChart) {
-      window.renderFinancialChart("bt-trade-chart", state.btTradeChart, { levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true });
+      window.renderFinancialChart("bt-trade-chart", state.btTradeChart, { ...state.chartOverlays, consumedLevels: false });
     }
     if (state.btSetupChart && window.renderFinancialChart) {
-      window.renderFinancialChart("bt-setup-chart", state.btSetupChart, { levels: true, m15Swings: true, eqZones: true, consumedLevels: true, sessions: true, orb: true, pivots: true, setups: true });
+      window.renderFinancialChart("bt-setup-chart", state.btSetupChart, { ...state.chartOverlays, consumedLevels: true });
     }
   }
 

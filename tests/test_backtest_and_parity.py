@@ -610,4 +610,6 @@ def test_mandatory_strategic_parity_demo_trace_vs_virtual_replay(temp_env):
     assert report.expected_signals == report.replayed_signals
     assert report.expected_transitions == report.replayed_transitions
     assert report.expected_attempts == report.replayed_attempts
-    assert len(report.code_manifest["module_hashes"]) == 6
+    assert len(report.code_manifest["module_hashes"]) == 8
+    assert "nanoliquidity/smc_core.py" in report.code_manifest["module_hashes"]
+    assert "nanoliquidity/strategy_smc.py" in report.code_manifest["module_hashes"]

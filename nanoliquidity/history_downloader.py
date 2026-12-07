@@ -449,11 +449,11 @@ class HistoryWarehouse:
             if sp.exists():
                 specs[sym] = json.loads(sp.read_text(encoding="utf-8"))
 
-        joint_hf = _compute_joint_window(items, require_ticks=True)
-        joint_m1 = _compute_joint_window(items, require_ticks=False)
-
         # Priorizar huecos de velas OHLC antes que micro-huecos de ticks para que nunca queden truncados
         bar_first_gaps = sorted(all_gaps, key=lambda g: (1 if g.get("kind") == "TICKS" else 0, int(g.get("gap_start_utc") or 0)))
+
+        joint_hf = _compute_joint_window(items, require_ticks=True, gaps=bar_first_gaps, integrity_summary=integrity_summary)
+        joint_m1 = _compute_joint_window(items, require_ticks=False, gaps=bar_first_gaps, integrity_summary=integrity_summary)
 
         return CoverageReport(
             generated_utc=now_iso,
@@ -498,8 +498,8 @@ class HistoryWarehouse:
             items=items,
             gaps=gaps,
             specs=specs,
-            joint_high_fidelity_period=_compute_joint_window(items, require_ticks=True),
-            joint_m1_bar_period=_compute_joint_window(items, require_ticks=False),
+            joint_high_fidelity_period=_compute_joint_window(items, require_ticks=True, gaps=gaps, integrity_summary=integrity_summary),
+            joint_m1_bar_period=_compute_joint_window(items, require_ticks=False, gaps=gaps, integrity_summary=integrity_summary),
             integrity_summary=integrity_summary,
         )
 
@@ -834,15 +834,23 @@ def _audit_symbol_ticks(
     return audit, all_gaps
 
 
-def _compute_joint_window(items: list[dict[str, Any]], require_ticks: bool) -> dict[str, Any]:
+def _compute_joint_window(
+    items: list[dict[str, Any]],
+    require_ticks: bool,
+    gaps: list[dict[str, Any]] | None = None,
+    integrity_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     req_pairs = [("XAUUSD", "H1"), ("XAUUSD", "M15"), ("XAUUSD", "M5"), ("XAUUSD", "M1"), ("NAS100", "H1"), ("NAS100", "M15"), ("NAS100", "M5"), ("NAS100", "M1")]
     if require_ticks:
         req_pairs.extend([("USD_CALENDAR", "CALENDAR"), ("XAUUSD", "TICKS"), ("NAS100", "TICKS")])
 
+    req_set = set(req_pairs)
     lookup = {(it["asset"], it["kind"]): it for it in items}
     starts = []
     ends = []
     missing = []
+    non_ok_assets: list[str] = []
+    item_gap_sum = 0
     for a, k in req_pairs:
         it = lookup.get((a, k))
         if not it or it["earliest_utc"] is None or it["latest_utc"] is None:
@@ -850,26 +858,107 @@ def _compute_joint_window(items: list[dict[str, Any]], require_ticks: bool) -> d
         else:
             starts.append(int(it["earliest_utc"]))
             ends.append(int(it["latest_utc"]))
+            st = str(it.get("status") or "OK")
+            gc = int(it.get("gap_count") or 0)
+            if st != "OK" or gc > 0:
+                non_ok_assets.append(f"{a}:{k}({st},huecos={gc})")
+            item_gap_sum += gc
 
     if missing or not starts or max(starts) >= min(ends):
         return {
             "available": False,
+            "effectively_verifiable": False,
+            "verifiable_status": "NO_VERIFICABLE",
             "start_utc": None,
             "end_utc": None,
+            "nominal_start_utc": None,
+            "nominal_end_utc": None,
+            "internal_discontinuities_count": 0,
+            "internal_discontinuity_seconds": 0,
+            "largest_continuous_verifiable_segment": None,
             "missing": missing,
             "reason": f"Falta cobertura en {', '.join(missing)}" if missing else "Sin intersección temporal común",
         }
+
     j_start = max(starts)
     j_end = min(ends)
+    nom_days = round((j_end - j_start) / 86400.0, 2)
+
+    # Inspeccionar discontinuidades internas dentro de la ventana nominal [j_start, j_end]
+    internal_gaps: list[tuple[int, int]] = []
+    for g in (gaps or []):
+        ak = (str(g.get("asset") or ""), str(g.get("kind") or ""))
+        if ak not in req_set:
+            continue
+        gs = int(g.get("gap_start_utc") or 0)
+        ge = int(g.get("gap_end_utc") or 0)
+        if ge > j_start and gs < j_end and ge > gs:
+            internal_gaps.append((max(j_start, gs), min(j_end, ge)))
+
+    # Fusionar intervalos de huecos internos y calcular tramo continuo más largo sin huecos
+    merged_gaps: list[tuple[int, int]] = []
+    for gs, ge in sorted(internal_gaps):
+        if not merged_gaps or gs > merged_gaps[-1][1]:
+            merged_gaps.append((gs, ge))
+        else:
+            merged_gaps[-1] = (merged_gaps[-1][0], max(merged_gaps[-1][1], ge))
+
+    gap_total_sec = sum(ge - gs for gs, ge in merged_gaps)
+    cursor = j_start
+    best_seg = (j_start, j_start)
+    for gs, ge in merged_gaps:
+        if gs > cursor and (gs - cursor) > (best_seg[1] - best_seg[0]):
+            best_seg = (cursor, gs)
+        cursor = max(cursor, ge)
+    if j_end > cursor and (j_end - cursor) > (best_seg[1] - best_seg[0]):
+        best_seg = (cursor, j_end)
+
+    tick_bad = False
+    if require_ticks and integrity_summary:
+        ta = integrity_summary.get("tick_audit") or {}
+        for sym_k in ("XAUUSD", "NAS100"):
+            ts_info = ta.get(sym_k) or {}
+            if int(ts_info.get("invalid_quotes") or 0) > 0 or int(ts_info.get("unverifiable_gaps") or 0) > 0:
+                tick_bad = True
+
+    internal_count = max(len(internal_gaps), item_gap_sum if non_ok_assets and not internal_gaps else 0)
+    effectively_verifiable = (internal_count == 0) and (not non_ok_assets) and (not tick_bad)
+    v_status = "VERIFICADA_CONTINUA" if effectively_verifiable else "NOMINAL_CON_DISCONTINUIDADES"
+    seg_days = round((best_seg[1] - best_seg[0]) / 86400.0, 2)
+    largest_seg = {
+        "start_utc": best_seg[0],
+        "end_utc": best_seg[1],
+        "start_iso": datetime.fromtimestamp(best_seg[0], tz=UTC).isoformat(),
+        "end_iso": datetime.fromtimestamp(best_seg[1], tz=UTC).isoformat(),
+        "days": seg_days,
+    }
+    if effectively_verifiable:
+        reason = "Cobertura conjunta continua verificada (0 discontinuidades internas)"
+    else:
+        reason = (
+            f"Cobertura temporal nominal con {internal_count} discontinuidad(es) interna(s) "
+            f"({', '.join(non_ok_assets) if non_ok_assets else 'huecos internos'}); "
+            f"tramo continuo verificable máx.: {seg_days} días"
+        )
+
     return {
         "available": True,
+        "effectively_verifiable": effectively_verifiable,
+        "verifiable_status": v_status,
         "start_utc": j_start,
         "end_utc": j_end,
         "start_iso": datetime.fromtimestamp(j_start, tz=UTC).isoformat(),
         "end_iso": datetime.fromtimestamp(j_end, tz=UTC).isoformat(),
-        "days": round((j_end - j_start) / 86400.0, 2),
+        "days": nom_days,
+        "nominal_start_utc": j_start,
+        "nominal_end_utc": j_end,
+        "nominal_days": nom_days,
+        "internal_discontinuities_count": internal_count,
+        "internal_discontinuity_seconds": gap_total_sec,
+        "largest_continuous_verifiable_segment": largest_seg,
+        "affected_series": non_ok_assets,
         "missing": [],
-        "reason": "Cobertura conjunta verificada",
+        "reason": reason,
     }
 
 

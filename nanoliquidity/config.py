@@ -18,12 +18,26 @@ EXPECTED_MAGICS: dict[str, int] = {
     ModalityId.GOLD_LIQUIDITY_TREND.value: 26120101,
     ModalityId.GOLD_LIQUIDITY_FREE.value: 26120102,
     ModalityId.NASDAQ_OPENING_RANGE.value: 26120103,
+    ModalityId.XAUUSD_SMC_REVERSAL.value: 26130101,
+    ModalityId.XAUUSD_SMC_CONTINUATION.value: 26130102,
+    ModalityId.NAS100_SMC_REVERSAL.value: 26130103,
+    ModalityId.NAS100_SMC_CONTINUATION.value: 26130104,
+}
+
+V12_REQUIRED_MODALITIES: set[str] = {
+    ModalityId.GOLD_LIQUIDITY_TREND.value,
+    ModalityId.GOLD_LIQUIDITY_FREE.value,
+    ModalityId.NASDAQ_OPENING_RANGE.value,
 }
 
 EXPECTED_SYMBOLS: dict[str, str] = {
     ModalityId.GOLD_LIQUIDITY_TREND.value: "XAUUSD",
     ModalityId.GOLD_LIQUIDITY_FREE.value: "XAUUSD",
     ModalityId.NASDAQ_OPENING_RANGE.value: "NAS100",
+    ModalityId.XAUUSD_SMC_REVERSAL.value: "XAUUSD",
+    ModalityId.XAUUSD_SMC_CONTINUATION.value: "XAUUSD",
+    ModalityId.NAS100_SMC_REVERSAL.value: "NAS100",
+    ModalityId.NAS100_SMC_CONTINUATION.value: "NAS100",
 }
 
 
@@ -66,8 +80,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("Los instrumentos autorizados son exclusivamente XAUUSD y NAS100.")
 
     modalities = cfg.get("modalities") or {}
-    if set(modalities.keys()) != set(EXPECTED_MAGICS.keys()):
-        raise ConfigError("Modalidades requeridas: GOLD_LIQUIDITY_TREND, GOLD_LIQUIDITY_FREE, NASDAQ_OPENING_RANGE.")
+    mod_keys = set(modalities.keys())
+    if not V12_REQUIRED_MODALITIES.issubset(mod_keys) or not mod_keys.issubset(set(EXPECTED_MAGICS.keys())):
+        raise ConfigError("Modalidades requeridas: GOLD_LIQUIDITY_TREND, GOLD_LIQUIDITY_FREE, NASDAQ_OPENING_RANGE (más SMC opcionales V1.3).")
     seen_magics: set[int] = set()
     for mod_name, mod_cfg in modalities.items():
         if not isinstance(mod_cfg.get("enabled"), bool):
@@ -156,6 +171,17 @@ def validate_config(cfg: dict[str, Any]) -> None:
     orb = cfg.get("strategy_orb") or {}
     if orb.get("or_start_ny") != "09:30" or orb.get("or_end_ny") != "09:45" or orb.get("entry_end_ny") != "16:00":
         raise ConfigError("Horarios de ORB obligatorios en V1.2: 09:30-09:45 apertura, 16:00 fin ventana NY (adaptado a cierre anticipado).")
+
+    smc = cfg.get("strategy_smc")
+    if smc is not None:
+        if not _is_finite_number(smc.get("min_net_rr")) or float(smc["min_net_rr"]) < 2.0:
+            raise ConfigError("El RR neto mínimo estratégico para SMC es 2.0.")
+        if type(smc.get("atr_period", 14)) is not int or int(smc.get("atr_period", 14)) < 5:
+            raise ConfigError("strategy_smc.atr_period inválido.")
+        if not _is_finite_number(smc.get("displacement_min_atr", 1.0)) or float(smc.get("displacement_min_atr", 1.0)) <= 0:
+            raise ConfigError("strategy_smc.displacement_min_atr debe ser > 0.")
+        if type(smc.get("limit_expiry_m5_bars", 12)) is not int or int(smc.get("limit_expiry_m5_bars", 12)) < 1:
+            raise ConfigError("strategy_smc.limit_expiry_m5_bars debe ser entero >= 1.")
 
     news = cfg.get("news") or {}
     if type(news.get("block_before_minutes")) is not int or news["block_before_minutes"] < 15:

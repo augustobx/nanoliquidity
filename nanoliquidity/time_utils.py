@@ -17,6 +17,7 @@ TIMEFRAME_SECONDS: dict[str, int] = {
     "M5": 300,
     "M15": 900,
     "H1": 3600,
+    "H4": 14400,
     "D1": 86400,
 }
 

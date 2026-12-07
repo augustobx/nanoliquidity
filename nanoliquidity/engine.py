@@ -21,12 +21,13 @@ from .db import Database
 from .execution import ExecutionManager, NANOLIQUIDITY_MAGICS, resolve_effective_weekly_close
 from .liquidity import LiquidityLevel, classify_h1_structure, compute_sessions_and_liquidity, detect_pivots
 from .market_data import MarketDataService, SymbolFeedSnapshot
-from .models import CloseReason, ENGINE_VERSION, LevelStatus, ModalityId, OperationalMode, RejectionCode, SetupState, Side
+from .models import CloseReason, ENGINE_VERSION, LevelStatus, ModalityId, OperationalMode, RejectionCode, SMC_MODALITIES, SetupState, Side, ZoneStatus
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
 from .parity import RuntimeEventAdapter
-from .risk import RiskBudgetManager, evaluate_trade_plan
+from .risk import RiskBudgetManager, evaluate_smc_trade_plan, evaluate_trade_plan
 from .strategy_liquidity import LiquidityHunterEngine, check_h1_filter
 from .strategy_orb import NasdaqORBEngine
+from .strategy_smc import SMCStrategyEngine, check_smc_trading_window
 from .time_utils import TZ_NY, UTC
 
 
@@ -107,6 +108,7 @@ class NanoLiquidityEngine:
 
         self.gold_engine = LiquidityHunterEngine(self.cfg, clock=self.clock)
         self.orb_engine = NasdaqORBEngine(self.cfg, clock=self.clock)
+        self.smc_engine = SMCStrategyEngine(self.cfg, clock=self.clock)
 
         self.expected_account_key: str | None = None
         self.last_calendar_refresh_utc: int = 0
@@ -177,6 +179,7 @@ class NanoLiquidityEngine:
             self.execution.cfg = new_cfg
             self.gold_engine.cfg = new_cfg
             self.orb_engine.cfg = new_cfg
+            self.smc_engine.cfg = new_cfg
             self.last_config_mtime = mtime
             self.db.log_audit("INFO", "CONFIG_RELOAD", "Configuración recargada en caliente sin alterar posiciones abiertas")
         except Exception as exc:
@@ -219,7 +222,7 @@ class NanoLiquidityEngine:
                 self.gold_engine.consumed_level_ids.add(lvl.level_id)
 
     def _discard_expired_persisted_setups(self, now_utc: int) -> None:
-        active_states = ("WAITING_LIQUIDITY_SWEEP", "SWEEP_DETECTED", "WAITING_RECLAIM", "RECLAIM_CONFIRMED", "WAITING_CONFIRMATION", "CONFIRMATION_DETECTED", "WAITING_MSS", "MSS_CONFIRMED", "WAITING_RETEST", "RETEST_DETECTED", "WAITING_TRIGGER")
+        active_states = ("WAITING_LIQUIDITY_SWEEP", "SWEEP_DETECTED", "WAITING_RECLAIM", "RECLAIM_CONFIRMED", "WAITING_CONFIRMATION", "CONFIRMATION_DETECTED", "WAITING_MSS", "MSS_CONFIRMED", "WAITING_DISPLACEMENT", "WAITING_FVG", "FVG_OB_READY", "PENDING_LIMIT_EMITTED", "WAITING_RETEST", "RETEST_DETECTED", "WAITING_TRIGGER")
         rows = self.db.query_all(
             f"SELECT setup_id, state, stage_deadline_utc FROM setups WHERE state IN ({','.join('?' for _ in active_states)})",
             active_states,
@@ -282,8 +285,12 @@ class NanoLiquidityEngine:
                 self.accounting.update_open_excursions(quotes_map, self.gw)
 
         # 5) Cierre semanal obligatorio independiente por símbolo
-        today_ny_iso = datetime.fromtimestamp(now_ts, tz=UTC).astimezone(TZ_NY).date().isoformat()
+        today_ny_dt = datetime.fromtimestamp(now_ts, tz=UTC).astimezone(TZ_NY).date()
+        today_ny_iso = today_ny_dt.isoformat()
         holiday_titles = self.calendar.get_holidays_for_date(today_ny_iso)
+        cal_holidays: set[date] = set()
+        if holiday_titles:
+            cal_holidays.add(today_ny_dt)
         weekly_statuses: dict[str, Any] = {}
         for sym in ("XAUUSD", "NAS100"):
             spec = feeds[sym].spec if sym in feeds else None
@@ -296,17 +303,32 @@ class NanoLiquidityEngine:
                     self.db.log_audit("WARN", "WEEKLY_CLOSE", f"Ejecutando cierre semanal obligatorio de {sym} pos={pid}: {wc.reason}", symbol=sym)
                     self.execution.close_position_verified(pid, CloseReason.WEEKLY_CLOSE, now_ts)
 
+        # Cancelación temprana de órdenes limit SMC vivas en eventos de noticias/cierre/fin de ventana incluso si falla el feed
+        has_active_limits = bool(self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' LIMIT 1"))
+        if acct.ok and not lock_reason and has_active_limits:
+            for sym_w in ("XAUUSD", "NAS100"):
+                wc_w = weekly_statuses.get(sym_w)
+                if wc_w is not None and (news_block.blocked or wc_w.block_new_entries or not check_smc_trading_window(sym_w, now_ts, self.cfg, calendar_holidays=cal_holidays)[0]):
+                    f_w = feeds.get(sym_w)
+                    self._cancel_stale_smc_orders(
+                        symbol=sym_w,
+                        levels=list(self.persisted_levels.get(sym_w, {}).values()),
+                        feed=f_w,
+                        news_block=news_block,
+                        wc=wc_w,
+                        cal_holidays=cal_holidays,
+                        now_ts=now_ts,
+                    )
+
         # 6) Clasificar eventos discretos compartidos (evita recalcular estructura en ticks redundantes sin cambios)
-        today_ny_dt = datetime.fromtimestamp(now_ts, tz=UTC).astimezone(TZ_NY).date()
-        cal_holidays: set[date] = set()
-        if holiday_titles:
-            cal_holidays.add(today_ny_dt)
 
         bars_map = {sym: feeds[sym].bars for sym in feeds if feeds[sym].spec is not None}
-        has_open_pos = bool(self.db.query_one("SELECT 1 FROM positions WHERE status='OPEN' LIMIT 1"))
+        has_open_pos = bool(self.db.query_one("SELECT 1 FROM positions WHERE status='OPEN' LIMIT 1")) or bool(
+            self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' LIMIT 1")
+        )
         has_active_setups = any(
             s.state not in (SetupState.SETUP_INVALIDATED, SetupState.SETUP_EXPIRED, SetupState.POSITION_CLOSED, SetupState.READY_TO_EXECUTE)
-            for s in list(self.gold_engine.active_setups.values()) + list(self.orb_engine.active_setups.values())
+            for s in list(self.gold_engine.active_setups.values()) + list(self.orb_engine.active_setups.values()) + list(self.smc_engine.active_setups.values())
         )
         _ev_list, _changed_syms, needs_eval = self.event_adapter.classify_cycle_events(
             now_ts=now_ts,
@@ -328,8 +350,9 @@ class NanoLiquidityEngine:
 
             xau_m5_close = xau_m5[-1].close_time if xau_m5 else 0
             xau_h1_close = xau_h1[-1].close_time if xau_h1 else 0
+            xau_h4 = xau_feed.bars.get("H4", [])
             xau_m15_close = xau_m15[-1].close_time if xau_m15 else 0
-            cache_key_x = (xau_m5_close, xau_m15_close)
+            cache_key_x = (xau_m5_close, xau_m15_close, xau_h1_close)
 
             cached_x = self._cached_sessions_levels.get("XAUUSD")
             forming_ended_x = cached_x is not None and any(s.status == "FORMING" and now_ts >= s.end_utc for s in cached_x[1])
@@ -348,6 +371,8 @@ class NanoLiquidityEngine:
                     m15_bars=xau_m15,
                     calendar_holidays=cal_holidays,
                     cfg=self.cfg,
+                    h1_bars=xau_h1,
+                    h4_bars=xau_h4,
                 )
                 self._cached_sessions_levels["XAUUSD"] = (cache_key_x, xau_sessions, xau_levels)
                 self._persist_sessions(xau_sessions)
@@ -376,15 +401,23 @@ class NanoLiquidityEngine:
                 m15_snap = getattr(self, "_cached_m15_snap", None)
 
             xau_spread_px = (xau_feed.quote.ask - xau_feed.quote.bid) if xau_feed.quote is not None else 0.0
-            shared_signals, trs, h1_snap = self.gold_engine.process_closed_bars(
-                xau_m5,
-                xau_m1,
-                xau_h1,
-                xau_levels,
-                xau_feed.spec.trade_tick_size,
-                now_ts,
-                observed_spread_px=xau_spread_px,
+            gold_legacy_enabled = (
+                bool(self.cfg["modalities"][ModalityId.GOLD_LIQUIDITY_TREND.value]["enabled"])
+                or bool(self.cfg["modalities"][ModalityId.GOLD_LIQUIDITY_FREE.value]["enabled"])
             )
+            if gold_legacy_enabled:
+                shared_signals, trs, h1_snap = self.gold_engine.process_closed_bars(
+                    xau_m5,
+                    xau_m1,
+                    xau_h1,
+                    xau_levels,
+                    xau_feed.spec.trade_tick_size,
+                    now_ts,
+                    observed_spread_px=xau_spread_px,
+                )
+            else:
+                shared_signals, trs = [], []
+                h1_snap = classify_h1_structure(xau_h1, now_ts, 2, 2)
             if h1_changed:
                 self._persist_structure("XAUUSD", "H1", h1_snap)
             if trs:
@@ -410,23 +443,48 @@ class NanoLiquidityEngine:
                 modality_live.update(
                     self._build_gold_live_views(xau_feed, xau_levels, h1_snap, m15_snap, news_block, weekly_statuses["XAUUSD"], budget_snap, now_ts)
                 )
+
+            # SMC V1.3 sobre XAUUSD (Reversal + Continuation) usando la misma infraestructura
+            if any(m in self.cfg["modalities"] for m in (ModalityId.XAUUSD_SMC_REVERSAL.value, ModalityId.XAUUSD_SMC_CONTINUATION.value)):
+                smc_x_views = self._run_smc_for_symbol(
+                    symbol="XAUUSD",
+                    feed=xau_feed,
+                    levels=xau_levels,
+                    acct=acct,
+                    lock_reason=lock_reason,
+                    effective_paused=effective_paused,
+                    news_block=news_block,
+                    wc=weekly_statuses["XAUUSD"],
+                    cal_holidays=cal_holidays,
+                    budget_snap=budget_snap,
+                    now_ts=now_ts,
+                )
+                modality_live.update(smc_x_views)
         elif needs_eval or self._cycle_count == 1 or not modality_live:
-            for mod_id in (ModalityId.GOLD_LIQUIDITY_TREND.value, ModalityId.GOLD_LIQUIDITY_FREE.value):
-                modality_live[mod_id] = self._unavailable_live_view(mod_id, "XAUUSD", feeds.get("XAUUSD"))
+            for mod_id in (ModalityId.GOLD_LIQUIDITY_TREND.value, ModalityId.GOLD_LIQUIDITY_FREE.value, ModalityId.XAUUSD_SMC_REVERSAL.value, ModalityId.XAUUSD_SMC_CONTINUATION.value):
+                if mod_id in self.cfg["modalities"]:
+                    modality_live[mod_id] = self._unavailable_live_view(mod_id, "XAUUSD", feeds.get("XAUUSD"))
 
         if (needs_eval or self._cycle_count == 1 or ModalityId.NASDAQ_OPENING_RANGE.value not in modality_live) and "NAS100" in feeds and feeds["NAS100"].spec is not None:
             nas_feed = feeds["NAS100"]
             nas_m5 = nas_feed.bars.get("M5", [])
             nas_m1 = nas_feed.bars.get("M1", [])
             nas_m15 = nas_feed.bars.get("M15", [])
+            nas_h1 = nas_feed.bars.get("H1", [])
+            nas_h4 = nas_feed.bars.get("H4", [])
 
             nas_m5_close = nas_m5[-1].close_time if nas_m5 else 0
             nas_m15_close = nas_m15[-1].close_time if nas_m15 else 0
-            cache_key_n = (nas_m5_close, nas_m15_close)
+            nas_h1_close = nas_h1[-1].close_time if nas_h1 else 0
+            cache_key_n = (nas_m5_close, nas_m15_close, nas_h1_close)
 
             cached_n = self._cached_sessions_levels.get("NAS100")
             forming_ended_n = cached_n is not None and any(s.status == "FORMING" and now_ts >= s.end_utc for s in cached_n[1])
-            if cached_n is None or cached_n[0] != cache_key_n or forming_ended_n:
+            ttl_expired_n = cached_n is not None and any(
+                l.expires_at_utc is not None and now_ts >= l.expires_at_utc and l.status in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED)
+                for l in cached_n[2]
+            )
+            if cached_n is None or cached_n[0] != cache_key_n or forming_ended_n or ttl_expired_n:
                 nas_sessions, nas_levels = compute_sessions_and_liquidity(
                     "NAS100",
                     nas_m5,
@@ -437,6 +495,8 @@ class NanoLiquidityEngine:
                     m15_bars=nas_m15,
                     calendar_holidays=cal_holidays,
                     cfg=self.cfg,
+                    h1_bars=nas_h1,
+                    h4_bars=nas_h4,
                 )
                 self._cached_sessions_levels["NAS100"] = (cache_key_n, nas_sessions, nas_levels)
                 self._persist_sessions(nas_sessions)
@@ -486,11 +546,27 @@ class NanoLiquidityEngine:
                 modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._build_orb_live_view(
                     nas_feed, nas_levels, or_state, news_block, weekly_statuses["NAS100"], budget_snap, now_ts
                 )
+            if any(m in self.cfg["modalities"] for m in (ModalityId.NAS100_SMC_REVERSAL.value, ModalityId.NAS100_SMC_CONTINUATION.value)):
+                modality_live.update(
+                    self._run_smc_for_symbol(
+                        symbol="NAS100",
+                        feed=nas_feed,
+                        levels=nas_levels,
+                        acct=acct,
+                        lock_reason=lock_reason,
+                        effective_paused=effective_paused,
+                        news_block=news_block,
+                        wc=weekly_statuses["NAS100"],
+                        cal_holidays=cal_holidays,
+                        budget_snap=budget_snap,
+                        now_ts=now_ts,
+                    )
+                )
         if needs_eval or self._cycle_count == 1 or ModalityId.NASDAQ_OPENING_RANGE.value not in modality_live:
             if "NAS100" not in feeds or feeds["NAS100"].spec is None:
-                modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._unavailable_live_view(
-                    ModalityId.NASDAQ_OPENING_RANGE.value, "NAS100", feeds.get("NAS100")
-                )
+                for mod_id in (ModalityId.NASDAQ_OPENING_RANGE.value, ModalityId.NAS100_SMC_REVERSAL.value, ModalityId.NAS100_SMC_CONTINUATION.value):
+                    if mod_id in self.cfg["modalities"]:
+                        modality_live[mod_id] = self._unavailable_live_view(mod_id, "NAS100", feeds.get("NAS100"))
         if modality_live:
             self._last_modality_live = dict(modality_live)
 
@@ -1001,9 +1077,9 @@ class NanoLiquidityEngine:
                         level_id, symbol, level_type, direction_side, price, formed_at_utc,
                         available_from_utc, origin_session, operational_date, status,
                         reached_at_utc, swept_at_utc, consumed_at_utc, invalidated_at_utc, expired_at_utc,
-                        invalidation_reason, category, zone_low, zone_high, confirmed_at_utc, expires_at_utc,
+                        invalidation_reason, category, liquidity_scope, zone_low, zone_high, confirmed_at_utc, expires_at_utc,
                         constituent_pivots_json, merged_labels_json, associated_setups_json
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lvl.level_id,
@@ -1023,6 +1099,7 @@ class NanoLiquidityEngine:
                         lvl.expired_at_utc,
                         lvl.invalidation_reason,
                         getattr(lvl, "category", "SESSION"),
+                        getattr(lvl, "liquidity_scope", "EXTERNAL"),
                         lvl.effective_zone()[0],
                         lvl.effective_zone()[1],
                         getattr(lvl, "confirmed_at_utc", None) or lvl.formed_at_utc,
@@ -1212,6 +1289,507 @@ class NanoLiquidityEngine:
                         getattr(t, "rejection_code", ""),
                     ),
                 )
+
+    def _run_smc_for_symbol(
+        self,
+        *,
+        symbol: str,
+        feed: SymbolFeedSnapshot,
+        levels: list[LiquidityLevel],
+        acct: Any,
+        lock_reason: str,
+        effective_paused: bool,
+        news_block: Any,
+        wc: Any,
+        cal_holidays: Any,
+        budget_snap: Any,
+        now_ts: int,
+    ) -> dict[str, Any]:
+        assert feed.spec is not None
+        mods_cfg = self.cfg.get("modalities") or {}
+        if symbol == "XAUUSD":
+            smc_sym_enabled = bool((mods_cfg.get(ModalityId.XAUUSD_SMC_REVERSAL.value) or {}).get("enabled", False) or (mods_cfg.get(ModalityId.XAUUSD_SMC_CONTINUATION.value) or {}).get("enabled", False))
+        else:
+            smc_sym_enabled = bool((mods_cfg.get(ModalityId.NAS100_SMC_REVERSAL.value) or {}).get("enabled", False) or (mods_cfg.get(ModalityId.NAS100_SMC_CONTINUATION.value) or {}).get("enabled", False))
+        if not smc_sym_enabled and not self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' AND symbol=? LIMIT 1", (symbol,)):
+            return {}
+        spread_px = (feed.quote.ask - feed.quote.bid) if feed.quote is not None else 0.0
+        smc_sigs, smc_trs, smc_info = self.smc_engine.process_closed_bars(
+            symbol=symbol,
+            m1_bars=feed.bars.get("M1", []),
+            m5_bars=feed.bars.get("M5", []),
+            m15_bars=feed.bars.get("M15", []),
+            h1_bars=feed.bars.get("H1", []),
+            h4_bars=feed.bars.get("H4", []),
+            levels=levels,
+            tick_size=feed.spec.trade_tick_size,
+            now_utc=now_ts,
+            observed_spread_px=spread_px,
+            calendar_holidays=cal_holidays,
+        )
+
+        # Cancelación causal de órdenes limit SMC vivas si cambia el entorno (noticias, cierre, ventana, invalidación o consumo de liquidez objetivo)
+        self._cancel_stale_smc_orders(symbol=symbol, levels=levels, feed=feed, news_block=news_block, wc=wc, cal_holidays=cal_holidays, now_ts=now_ts)
+
+        if smc_trs or smc_sigs or (self._cycle_count % 12 == 0):
+            self._persist_smc_data(symbol, smc_trs, smc_info, now_ts)
+
+        for sig in smc_sigs:
+            self._handle_smc_signal(
+                sig=sig,
+                feed=feed,
+                levels=levels,
+                acct=acct,
+                lock_reason=lock_reason,
+                effective_paused=effective_paused,
+                news_block=news_block,
+                wc_block=wc.block_new_entries,
+                wc_reason=wc.reason,
+                now_ts=now_ts,
+            )
+
+        if not self.clock.is_virtual or self._cycle_count % 60 == 0 or smc_trs or smc_sigs:
+            return self._build_smc_live_views(symbol, feed, levels, smc_info, news_block, wc, budget_snap, now_ts)
+        return {}
+
+    def get_active_limit_watches(self) -> list[dict[str, Any]]:
+        """Retorna umbrales numéricos (limit/SL/TP) de órdenes LIMIT activas para despertar al planificador cronológico."""
+        rows = self.db.query_all("SELECT symbol, direction, requested_price, sl_price, tp_price, context_snapshot_json FROM orders WHERE order_kind='LIMIT' AND state='PLACED'")
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ctx = {}
+            try:
+                ctx = json.loads(r.get("context_snapshot_json") or "{}")
+            except Exception:
+                ctx = {}
+            emitted_s = int(ctx.get("limit_emitted_utc") or 0)
+            out.append(
+                {
+                    "symbol": str(r["symbol"]),
+                    "direction": str(r["direction"]),
+                    "limit": float(r["requested_price"]),
+                    "sl": float(r["sl_price"] or 0.0),
+                    "tp": float(r["tp_price"] or 0.0),
+                    "after_ms": emitted_s * 1000 if emitted_s > 0 else 0,
+                }
+            )
+        return out
+
+    def _cancel_stale_smc_orders(
+        self,
+        *,
+        symbol: str,
+        levels: list[LiquidityLevel],
+        feed: SymbolFeedSnapshot | None,
+        news_block: Any,
+        wc: Any,
+        now_ts: int,
+        cal_holidays: set[date] | None = None,
+    ) -> None:
+        placed = self.db.query_all(
+            "SELECT * FROM orders WHERE symbol=? AND order_kind='LIMIT' AND state='PLACED'",
+            (symbol,),
+        )
+        if not placed:
+            return
+        lvl_map = {lv.level_id: lv for lv in levels}
+        z_map = self.smc_engine.zones_by_sym.get(symbol, {})
+        win_ok, win_reason = check_smc_trading_window(symbol, now_ts, self.cfg, calendar_holidays=cal_holidays)
+        for row in placed:
+            tk = int(row["order_ticket"])
+            reason = ""
+            if news_block.blocked:
+                reason = f"Cancelada por noticia de alto impacto: {news_block.reason}"
+            elif wc.block_new_entries:
+                reason = f"Cancelada por cierre de mercado/semanal: {wc.reason}"
+            elif not win_ok:
+                reason = f"Cancelada por fin de ventana operativa SMC: {win_reason}"
+            else:
+                ctx = json.loads(row.get("context_snapshot_json") or "{}")
+                t_lid = str(ctx.get("target_liquidity_id") or "")
+                t_lv = lvl_map.get(t_lid)
+                if t_lv is not None and t_lv.status in (LevelStatus.CONSUMED, LevelStatus.INVALIDATED, LevelStatus.EXPIRED):
+                    reason = f"Liquidez objetivo {t_lv.level_type} consumida/invalidada antes del retroceso"
+                elif not reason:
+                    fvg_id = str(ctx.get("fvg_id") or "")
+                    z = z_map.get(fvg_id)
+                    if z is not None and z.status in (ZoneStatus.INVALIDATED, ZoneStatus.EXPIRED):
+                        reason = f"Zona FVG {z.status.value}: {z.invalidation_reason or 'caducada'}"
+                if not reason and feed is not None and feed.quote is not None:
+                    sl_p = float(row["sl_price"])
+                    tp_p = float(row["tp_price"])
+                    is_buy = str(row["direction"]) == "BUY"
+                    if sl_p > 0 and ((is_buy and feed.quote.bid <= sl_p + 1e-12) or ((not is_buy) and feed.quote.ask >= sl_p - 1e-12)):
+                        reason = "Invalidación de extremo estructural SL antes del fill de la orden limit"
+                    elif tp_p > 0 and ((is_buy and feed.quote.bid >= tp_p - 1e-12) or ((not is_buy) and feed.quote.ask <= tp_p + 1e-12)):
+                        reason = "Objetivo estructural TP alcanzado sin retroceso previo a la orden limit"
+            if reason:
+                self.execution.cancel_pending_limit_order(tk, reason, now_ts, is_expired=False)
+
+    def _persist_smc_data(
+        self,
+        symbol: str,
+        transitions: list[Any],
+        smc_info: dict[str, Any],
+        now_ts: int,
+    ) -> None:
+        z_map = self.smc_engine.zones_by_sym.get(symbol, {})
+        now_iso = self.clock.iso_now()
+        with self.db.transaction(immediate=True) as conn:
+            for z in z_map.values():
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO smc_zones(
+                        zone_id, zone_kind, symbol, timeframe, direction, formed_at_utc, available_from_utc,
+                        expires_at_utc, zone_low, zone_high, midpoint, wick_low, wick_high,
+                        displacement_ratio, associated_break_id, status, first_touch_utc,
+                        mitigated_at_utc, invalidated_at_utc, expired_at_utc, invalidation_reason, updated_utc
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        z.zone_id,
+                        "OB" if hasattr(z, "wick_low") else "FVG",
+                        z.symbol,
+                        z.timeframe,
+                        z.direction,
+                        z.formed_at_utc,
+                        z.available_from_utc,
+                        z.expires_at_utc,
+                        z.zone_low,
+                        z.zone_high,
+                        z.midpoint,
+                        getattr(z, "wick_low", None),
+                        getattr(z, "wick_high", None),
+                        float(z.displacement_ratio),
+                        z.associated_break_id,
+                        z.status.value,
+                        z.first_touch_utc,
+                        z.mitigated_at_utc,
+                        z.invalidated_at_utc,
+                        z.expired_at_utc,
+                        z.invalidation_reason,
+                        now_iso,
+                    ),
+                )
+            for tf_k in ("H4_ctx", "H1_ctx", "M15_ctx", "M5_ctx"):
+                ctx = smc_info.get(tf_k.lower())
+                if ctx is None:
+                    continue
+                for ev in ctx.events[-15:]:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO smc_events(
+                            event_id, symbol, timeframe, kind, direction, scope, broken_swing_price,
+                            broken_swing_open_utc, break_bar_open_utc, confirmed_at_utc,
+                            break_close_price, displacement_ratio, is_displacement, reason
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ev.event_id, ev.symbol, ev.timeframe, ev.kind, ev.direction, ev.scope,
+                            ev.broken_swing_price, ev.broken_swing_open_utc, ev.break_bar_open_utc,
+                            ev.confirmed_at_utc, ev.break_close_price, ev.displacement_ratio,
+                            1 if ev.is_displacement else 0, ev.reason,
+                        ),
+                    )
+            for s in self.smc_engine.active_setups.values():
+                if s.symbol != symbol:
+                    continue
+                ctx_d = {
+                    "setup_family": s.setup_family,
+                    "h4_bias": s.h4_bias,
+                    "h1_bias": s.h1_bias,
+                    "m15_bias": s.m15_bias,
+                    "displacement_ratio": round(s.displacement_ratio, 4),
+                    "fvg_id": s.fvg.zone_id if s.fvg else "",
+                    "fvg_zone": [s.fvg.zone_low, s.fvg.zone_high] if s.fvg else None,
+                    "fvg_formed_utc": s.fvg.formed_at_utc if s.fvg else None,
+                    "fvg_available_utc": s.fvg.available_from_utc if s.fvg else None,
+                    "ob_id": s.ob.zone_id if s.ob else "",
+                    "ob_zone": [s.ob.zone_low, s.ob.zone_high] if s.ob else None,
+                    "ob_formed_utc": s.ob.formed_at_utc if s.ob else None,
+                    "ob_available_utc": s.ob.available_from_utc if s.ob else None,
+                    "zone_selection_reason": s.zone_selection_reason,
+                    "dealing_range": s.dealing_range.to_dict() if s.dealing_range else None,
+                    "limit_expiry_utc": s.limit_expiry_utc,
+                    "order_ticket": s.order_ticket,
+                    "checklist": s.build_checklist(now_ts),
+                }
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO setups(
+                        setup_id, modality, symbol, engine_type, direction, state,
+                        source_level_id, source_level_price, source_level_type,
+                        sweep_bar_time, sweep_extreme, reclaim_bar_time, mss_level, mss_bar_time,
+                        trigger_bar_time, entry_est, sl_price, reason,
+                        stage_deadline_utc, shared_key, context_json, created_utc, updated_utc,
+                        rejection_code, setup_family, setup_type, sl_justification_json, engine_version
+                    ) VALUES(?, ?, ?, 'MOTOR_SMC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        s.setup_id,
+                        s.modality,
+                        s.symbol,
+                        s.direction.value,
+                        s.state.value,
+                        s.source_level.level_id if s.source_level else (s.break_event.event_id if s.break_event else None),
+                        s.source_level.price if s.source_level else (s.break_event.broken_swing_price if s.break_event else None),
+                        s.source_level.level_type if s.source_level else (f"BOS_{s.h1_bias}" if s.break_event else s.setup_family),
+                        s.sweep_bar.open_time if s.sweep_bar else None,
+                        s.sweep_extreme,
+                        s.reclaim_bar.open_time if s.reclaim_bar else None,
+                        s.break_event.broken_swing_price if s.break_event else None,
+                        s.displacement_bar.open_time if s.displacement_bar else None,
+                        s.fvg.bar3_open_utc if s.fvg else None,
+                        s.entry_limit_price,
+                        s.sl_price,
+                        s.invalid_reason or s.zone_selection_reason or s.setup_family,
+                        s.limit_expiry_utc or s.stage_deadline_utc,
+                        s.shared_key,
+                        json.dumps(ctx_d, ensure_ascii=False, default=str),
+                        s.created_utc,
+                        s.updated_utc,
+                        s.rejection_code,
+                        s.setup_family,
+                        s.setup_family,
+                        json.dumps(s.sl_audit or {}, ensure_ascii=False, default=str),
+                        ENGINE_VERSION,
+                    ),
+                )
+            for t in transitions:
+                conn.execute(
+                    """
+                    INSERT INTO setup_transitions(
+                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json, rejection_code
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        t.ts_utc, t.symbol, t.modality, t.setup_id, t.from_state, t.to_state, t.reason,
+                        json.dumps(t.candles), json.dumps(t.prices), json.dumps(t.decision_data), t.rejection_code,
+                    ),
+                )
+
+    def _handle_smc_signal(
+        self,
+        *,
+        sig: Any,
+        feed: SymbolFeedSnapshot,
+        levels: list[LiquidityLevel],
+        acct: Any,
+        lock_reason: str,
+        effective_paused: bool,
+        news_block: Any,
+        wc_block: bool,
+        wc_reason: str,
+        now_ts: int,
+    ) -> None:
+        assert feed.spec is not None
+        mod_id = sig.modality
+        sym = sig.symbol
+        if not self.cfg["modalities"][mod_id]["enabled"]:
+            self._record_signal(sig.setup.setup_id, mod_id, sym, sig.direction.value, False, "Modalidad SMC deshabilitada", False, sig.setup.shared_key, sig.entry_limit_price, sig.sl_price, None, None, None, sig.session_name, {}, setup_type=sig.setup_family)
+            return
+
+        snap = self.budget_mgr.get_budget_snapshot(now_ts)
+        plan = None
+        block_reason = ""
+        block_code = ""
+        if lock_reason:
+            block_reason = lock_reason
+            block_code = RejectionCode.EXECUTION_ERROR.value
+        elif not feed.feed_ok or feed.quote is None:
+            block_reason = f"Feed no operable: {feed.reason}"
+            block_code = RejectionCode.MARKET_CLOSED.value if not feed.market_open else RejectionCode.FEED_STALE.value
+        elif wc_block:
+            block_reason = wc_reason
+            block_code = RejectionCode.MARKET_CLOSED.value
+        elif news_block.blocked:
+            block_reason = news_block.reason
+            block_code = RejectionCode.NEWS_BLOCKED.value
+        elif int(sig.expiry_utc) <= int(now_ts):
+            block_reason = "Orden SMC expirada antes de colocación tras retraso/reinicio del motor"
+            block_code = RejectionCode.PENDING_ORDER_EXPIRED.value
+        else:
+            avail_ok, avail_usd, avail_msg = self.budget_mgr.max_available_for_new_trade(snap, mod_id, acct.equity)
+            plan = evaluate_smc_trade_plan(
+                gw=self.gw,
+                cfg=self.cfg,
+                spec=feed.spec,
+                quote=feed.quote,
+                direction=sig.direction,
+                entry_limit_price_raw=sig.entry_limit_price,
+                sl_price_raw=sig.sl_price,
+                levels=levels,
+                free_margin_usd=acct.margin_free,
+                risk_budget_for_trade_usd=avail_usd if avail_ok else float(self.cfg["risk"]["max_risk_per_trade_usd"]),
+                now_utc=now_ts,
+                sl_audit=sig.sl_audit,
+            )
+            if not avail_ok:
+                block_reason = avail_msg
+                block_code = RejectionCode.RISK_BUDGET_EXHAUSTED.value
+            elif not plan.approved:
+                block_reason = plan.reason
+                block_code = plan.rejection_code or RejectionCode.EXECUTION_ERROR.value
+
+        dr_ctx = sig.setup.dealing_range.classify_price(sig.entry_limit_price, sig.direction.value) if sig.setup.dealing_range else {}
+        sig_payload = {
+            "setup_family": sig.setup_family,
+            "h4_bias": sig.h4_bias,
+            "h1_bias": sig.h1_bias,
+            "m15_bias": sig.m15_bias,
+            "source_level_type": sig.setup.source_level.level_type if sig.setup.source_level else f"BOS_{sig.h1_bias}",
+            "target_level_type": plan.target_level.level_type if (plan and plan.target_level) else "",
+            "displacement_ratio": round(sig.setup.displacement_ratio, 4),
+            "fvg_id": sig.setup.fvg.zone_id if sig.setup.fvg else "",
+            "ob_id": sig.setup.ob.zone_id if sig.setup.ob else "",
+            "zone_selection_reason": sig.setup.zone_selection_reason,
+            "dealing_range_ctx": dr_ctx,
+            "expiry_utc": sig.expiry_utc,
+        }
+
+        if block_reason or plan is None or not plan.approved:
+            final_reason = block_reason or (plan.reason if plan else "Validación SMC fallida")
+            final_code = block_code or (plan.rejection_code if plan else RejectionCode.EXECUTION_ERROR.value)
+            sig.setup.rejection_code = final_code
+            sig.setup.invalid_reason = final_reason
+            sig.setup.state = SetupState.SETUP_INVALIDATED
+            self._record_signal(
+                sig.setup.setup_id, mod_id, sym, sig.direction.value, False, final_reason, False, sig.setup.shared_key,
+                plan.entry_price if plan else sig.entry_limit_price, sig.sl_price,
+                plan.tp_price if plan else None, plan.expected_rr if plan else None,
+                plan.reserved_risk_usd if plan else None, sig.session_name, sig_payload,
+                rejection_code=final_code, available_liquidity_rr=plan.available_liquidity_rr if plan else None,
+                tp_method="STRUCTURAL_SMC", setup_type=sig.setup_family,
+                intermediate_refs=getattr(plan, "intermediate_structural_refs", []) if plan else [],
+            )
+            self.db.log_audit("INFO", "SMC_SIGNAL_REJECTED", final_reason, modality=mod_id, symbol=sym)
+            return
+
+        self._record_signal(
+            sig.setup.setup_id, mod_id, sym, sig.direction.value, True, f"Señal SMC aprobada ({plan.reason})", False, sig.setup.shared_key,
+            plan.entry_price, plan.sl_price, plan.tp_price, plan.expected_rr, plan.reserved_risk_usd,
+            sig.session_name, sig_payload, rejection_code="", available_liquidity_rr=plan.available_liquidity_rr,
+            tp_method=plan.tp_method, setup_type=sig.setup_family,
+            intermediate_refs=getattr(plan, "intermediate_structural_refs", []),
+        )
+
+        if effective_paused or not self._is_demo_orders_active():
+            if not effective_paused:
+                self.db.log_audit("INFO", "MONITOR_SIGNAL", f"[MONITOR_ONLY] Orden LIMIT SMC simulada sin envío a MT5: {plan.reason}", modality=mod_id, symbol=sym)
+            return
+
+        ctx_snap = {
+            **sig_payload,
+            "setup_type": sig.setup_family,
+            "source_level_price": sig.setup.source_level.price if sig.setup.source_level else None,
+            "target_level_price": plan.target_level.price if plan.target_level else None,
+            "target_liquidity_id": plan.target_level.level_id if plan.target_level else "",
+            "sweep_bar_time": sig.setup.sweep_bar.open_time if sig.setup.sweep_bar else None,
+            "sweep_extreme": sig.setup.sweep_extreme,
+            "mss_bar_time": sig.setup.displacement_bar.open_time if sig.setup.displacement_bar else None,
+            "trigger_bar_time": sig.setup.fvg.bar3_open_utc if sig.setup.fvg else None,
+            "intermediate_refs": getattr(plan, "intermediate_structural_refs", []),
+            "tp_method": plan.tp_method,
+            "signal_time_msc": int(now_ts) * 1000,
+            "sl_audit": sig.sl_audit,
+        }
+        ok_pl, _msg_pl, order_tk = self.execution.place_pending_limit_order(
+            modality=mod_id,
+            setup_id=sig.setup.setup_id,
+            plan=plan,
+            spec=feed.spec,
+            expiry_utc=sig.expiry_utc,
+            session_name=sig.session_name,
+            entry_reason=sig.human_reason,
+            context_snapshot=ctx_snap,
+            equity_usd=acct.equity,
+            now_utc=now_ts,
+        )
+        if ok_pl and order_tk is not None:
+            sig.setup.order_ticket = order_tk
+            sig.setup.limit_emitted_utc = now_ts
+            sig.setup.state = SetupState.PENDING_LIMIT_EMITTED
+
+    def _build_smc_live_views(
+        self,
+        symbol: str,
+        feed: SymbolFeedSnapshot,
+        levels: list[LiquidityLevel],
+        smc_info: dict[str, Any],
+        news_block: Any,
+        wc: Any,
+        budget_snap: Any,
+        now_ts: int,
+    ) -> dict[str, Any]:
+        views: dict[str, Any] = {}
+        mods = (
+            (ModalityId.XAUUSD_SMC_REVERSAL.value, ModalityId.XAUUSD_SMC_CONTINUATION.value)
+            if symbol == "XAUUSD"
+            else (ModalityId.NAS100_SMC_REVERSAL.value, ModalityId.NAS100_SMC_CONTINUATION.value)
+        )
+        h4_ctx = smc_info.get("h4_ctx")
+        h1_ctx = smc_info.get("h1_ctx")
+        m15_ctx = smc_info.get("m15_ctx")
+        dr = smc_info.get("dealing_range")
+        pending_orders = self.db.query_all("SELECT * FROM orders WHERE symbol=? AND order_kind='LIMIT' AND state='PLACED'", (symbol,))
+        open_positions = self.db.query_all("SELECT * FROM positions WHERE symbol=? AND status='OPEN'", (symbol,))
+
+        for mod_id in mods:
+            if mod_id not in self.cfg["modalities"]:
+                continue
+            enabled = bool(self.cfg["modalities"][mod_id]["enabled"])
+            mod_pend = next((o for o in pending_orders if str(o["modality"]) == mod_id), None)
+            mod_open = next((p for p in open_positions if str(p["modality"]) == mod_id), None)
+            act_setups = [
+                s for s in self.smc_engine.active_setups.values()
+                if s.modality == mod_id and s.state not in (SetupState.SETUP_INVALIDATED, SetupState.SETUP_EXPIRED, SetupState.POSITION_CLOSED)
+            ]
+            latest = act_setups[-1] if act_setups else None
+
+            if not enabled:
+                state_str = SetupState.PAUSED.value
+                narrative = "Modalidad SMC deshabilitada desde configuración."
+            elif mod_open is not None:
+                state_str = SetupState.POSITION_OPEN.value
+                narrative = f"Posición {mod_open['direction']} ABIERTA #{mod_open['position_id']} @ {mod_open['entry_price']} (SL={mod_open['sl_initial']}, TP={mod_open['tp_initial']})."
+            elif mod_pend is not None:
+                state_str = SetupState.PENDING_LIMIT_EMITTED.value
+                rem_s = max(0, int((mod_pend.get("expiry_utc") or now_ts) - now_ts))
+                narrative = f"Orden {mod_pend['direction']} LIMIT pendiente #{mod_pend['order_ticket']} @ {mod_pend['requested_price']} esperando retroceso ({rem_s // 60}m {rem_s % 60}s restantes; NO ejecutada aún)."
+            elif news_block.blocked:
+                state_str = SetupState.NEWS_BLOCKED.value
+                narrative = news_block.reason
+            elif wc.block_new_entries:
+                state_str = SetupState.MARKET_CLOSED.value
+                narrative = wc.reason
+            elif latest is not None:
+                state_str = latest.state.value
+                narrative = latest.zone_selection_reason or f"Setup {latest.setup_family} en curso ({latest.direction.value})."
+            else:
+                state_str = SetupState.SCANNING.value
+                narrative = (
+                    f"{symbol} H4={h4_ctx.bias.value if h4_ctx else 'N/D'} · H1={h1_ctx.bias.value if h1_ctx else 'N/D'} · "
+                    f"M15={m15_ctx.bias.value if m15_ctx else 'N/D'}. Escaneando estructura causal SMC y liquidez externa."
+                )
+
+            views[mod_id] = {
+                "modality": mod_id,
+                "enabled": enabled,
+                "symbol": symbol,
+                "state": state_str,
+                "is_smc": True,
+                "h4_context": {"bias": h4_ctx.bias.value, "reason": h4_ctx.reason} if h4_ctx else None,
+                "h1_context": {"bias": h1_ctx.bias.value, "reason": h1_ctx.reason} if h1_ctx else None,
+                "m15_context": {"bias": m15_ctx.bias.value, "reason": m15_ctx.reason} if m15_ctx else None,
+                "dealing_range": dr.to_dict() if dr else None,
+                "pending_limit_order": dict(mod_pend) if mod_pend else None,
+                "open_position": dict(mod_open) if mod_open else None,
+                "checklist": latest.build_checklist(now_ts) if latest else [],
+                "relevant_levels": [l.to_dict() for l in levels if l.status in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED)],
+                "narrative": narrative,
+                "budget_remaining_usd": budget_snap.budget_remaining_usd,
+            }
+        return views
 
     def _build_gold_live_views(
         self,

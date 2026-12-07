@@ -16,7 +16,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
 from .accounting import AccountingService
-from .backtest import BacktestStore, _resolve_run_files, get_backtest_trade_chart, load_backtest_report
+from .backtest import BacktestStore, _resolve_run_files, get_backtest_setup_chart, get_backtest_trade_chart, load_backtest_report
 from .db import Database
 from .history_downloader import HistoryWarehouse
 from .time_utils import TZ_ARG, UTC
@@ -224,6 +224,46 @@ def render_trade_png(
                     ax.axhline(ol, color="#B91C1C", linestyle="-.", linewidth=1.0, zorder=2)
                     ax.text(0.5, ol, f" OR Low {round(ol, digits)}", color="#B91C1C", fontsize=7.8, va="top", zorder=6)
 
+        # 3b) Zonas SMC (FVG, OB) y Equilibrio Dealing Range cuando aplique
+        t_win_lo = int(bars[0]["time"]) if bars else open_utc
+        t_win_hi = int(bars[-1]["time"]) if bars else close_utc
+        for z in (chart_payload.get("smc_zones") or [])[:12]:
+            zlo = float(z.get("zone_low") or 0.0)
+            zhi = float(z.get("zone_high") or 0.0)
+            if zhi < view_min or zlo > view_max:
+                continue
+            z_avail = int(z.get("available_from_utc") or t_win_lo)
+            if z_avail > t_win_hi:
+                continue
+            x_z0 = _index_bar_pos(bars, max(t_win_lo, z_avail))
+            z_end_u = z.get("mitigated_at_utc") or z.get("invalidated_at_utc") or z.get("expired_at_utc") or t_win_hi
+            x_z1 = max(x_z0 + 1.5, float(_index_bar_pos(bars, min(t_win_hi, int(z_end_u)))))
+            z_kind = str(z.get("zone_kind") or "FVG")
+            z_col = "#0D9488" if z_kind == "FVG" else "#7C3AED"
+            z_st = str(z.get("status") or "AVAILABLE")
+            alpha_z = 0.16 if z_st in ("AVAILABLE", "PARTIALLY_MITIGATED") else 0.07
+            ax.add_patch(
+                Rectangle(
+                    (x_z0, min(zlo, zhi)),
+                    max(1.5, x_z1 - x_z0),
+                    max(abs(zhi - zlo), (view_max - view_min) * 0.004),
+                    facecolor=z_col,
+                    alpha=alpha_z,
+                    edgecolor=z_col,
+                    linewidth=0.8,
+                    linestyle=":" if z_st in ("MITIGATED", "EXPIRED") else "-",
+                    zorder=2,
+                )
+            )
+            ax.text(x_z0 + 0.3, max(zlo, zhi), f" {z_kind} ({z_st})", color="#0F172A", fontsize=6.9, va="bottom", zorder=6)
+
+        dr_ctx = chart_payload.get("dealing_range")
+        if isinstance(dr_ctx, dict) and dr_ctx.get("equilibrium") is not None:
+            eq_px = float(dr_ctx["equilibrium"])
+            if view_min <= eq_px <= view_max:
+                ax.axhline(eq_px, color="#475569", linestyle="-.", linewidth=0.9, alpha=0.8, zorder=2)
+                ax.text(0.5, eq_px, f" Eq 50% ({round(eq_px, digits)})", color="#0F172A", fontsize=7.2, va="bottom", zorder=6)
+
         ax.axhline(entry, color="#1D4ED8", linestyle="-", linewidth=1.25, zorder=5)
         ax.axhline(sl, color="#DC2626", linestyle="--", linewidth=1.2, zorder=5)
         ax.axhline(tp, color="#059669", linestyle="--", linewidth=1.2, zorder=5)
@@ -381,6 +421,7 @@ def build_visual_audit_zip(
             "mfe_price", "mae_price", "mfe_ts_utc", "mae_ts_utc", "excursion_coverage",
             "closed_under_60s", "close_reason", "entry_reason", "session_name", "verification_status",
             "open_time_utc", "open_time_arg", "close_time_utc", "close_time_arg", "duration_seconds",
+            "setup_type", "tp_method", "order_ticket", "limit_emitted_utc", "target_liquidity_id", "h4_bias", "h1_bias", "m15_bias",
             "signal_time_msc", "request_time_msc", "broker_arrival_time_msc", "fill_time_msc",
             "sl_tp_active_from_msc", "close_time_msc",
         ]
@@ -389,6 +430,80 @@ def build_visual_audit_zip(
         for tr in trades:
             writer.writerow(tr)
         zf.writestr("operaciones.csv", csv_buf.getvalue().encode("utf-8-sig"))
+
+        # 2b) Órdenes limit, zonas SMC y gráficos de órdenes no ejecutadas / setups rechazados
+        try:
+            limit_orders = run_db.query_all("SELECT * FROM orders ORDER BY rowid ASC")
+            smc_zones_all = run_db.query_all("SELECT * FROM smc_zones ORDER BY available_from_utc ASC")
+        except Exception:
+            limit_orders, smc_zones_all = [], []
+        if limit_orders:
+            lo_buf = io.StringIO()
+            lo_cols = list(limit_orders[0].keys())
+            lo_w = csv.DictWriter(lo_buf, fieldnames=lo_cols, extrasaction="ignore")
+            lo_w.writeheader()
+            for o in limit_orders:
+                lo_w.writerow(o)
+            zf.writestr("ordenes_limit.csv", lo_buf.getvalue().encode("utf-8-sig"))
+        if smc_zones_all:
+            zf.writestr("zonas_smc.json", json.dumps(smc_zones_all, ensure_ascii=False, indent=2, default=str).encode("utf-8"))
+
+        unfilled_lim = [o for o in limit_orders if str(o.get("order_kind") or "") == "LIMIT" and str(o.get("state") or "") in ("EXPIRED", "CANCELLED", "REJECTED")]
+        for o in unfilled_lim[:20]:
+            sid_o = str(o.get("setup_id") or "")
+            tk_o = int(o.get("order_ticket") or 0)
+            if not sid_o:
+                continue
+            try:
+                sc = get_backtest_setup_chart(warehouse, store, run_id, sid_o, "M5")
+                if not sc.get("selected_trade"):
+                    sc["selected_trade"] = {
+                        "position_id": tk_o,
+                        "direction": o.get("direction") or "BUY",
+                        "modality": o.get("modality") or "",
+                        "entry_price": float(o.get("requested_price") or 0.0),
+                        "exit_price": float(o.get("requested_price") or 0.0),
+                        "sl_initial": float(o.get("sl_price") or 0.0),
+                        "tp_initial": float(o.get("tp_price") or 0.0),
+                        "open_time_utc": int(sc["bars"][-1]["time"]) if sc.get("bars") else 0,
+                        "close_time_utc": int(sc["bars"][-1]["time"]) if sc.get("bars") else 0,
+                        "net_pnl": 0.0,
+                        "risk_usd": 0.0,
+                        "expected_rr": 0.0,
+                        "close_reason": f"NO_EJECUTADA:{o.get('state')}",
+                        "entry_reason": f"Limit @{o.get('requested_price')} ({o.get('cancel_reason') or o.get('state')})",
+                    }
+                zf.writestr(f"ordenes_no_ejecutadas/ord_{tk_o}_M5.png", render_trade_png(sc, "M5"))
+            except Exception:
+                pass
+
+        rej_setups = [s for s in setups if str(s.get("state") or "") in ("SETUP_INVALIDATED", "SETUP_EXPIRED")]
+        for s in rej_setups[:20]:
+            sid_r = str(s.get("setup_id") or "")
+            if not sid_r:
+                continue
+            try:
+                sc = get_backtest_setup_chart(warehouse, store, run_id, sid_r, "M5")
+                if not sc.get("selected_trade"):
+                    sc["selected_trade"] = {
+                        "position_id": 0,
+                        "direction": s.get("direction") or "BUY",
+                        "modality": s.get("modality") or "",
+                        "entry_price": float(s.get("entry_est") or s.get("mss_level") or s.get("source_level_price") or 0.0),
+                        "exit_price": float(s.get("entry_est") or s.get("mss_level") or s.get("source_level_price") or 0.0),
+                        "sl_initial": float(s.get("sl_price") or s.get("sweep_extreme") or 0.0),
+                        "tp_initial": float(s.get("entry_est") or s.get("mss_level") or s.get("source_level_price") or 0.0),
+                        "open_time_utc": int(sc["bars"][-1]["time"]) if sc.get("bars") else 0,
+                        "close_time_utc": int(sc["bars"][-1]["time"]) if sc.get("bars") else 0,
+                        "net_pnl": 0.0,
+                        "risk_usd": 0.0,
+                        "expected_rr": 0.0,
+                        "close_reason": str(s.get("state") or ""),
+                        "entry_reason": f"Setup rechazado: {s.get('rejection_code') or s.get('reason')}",
+                    }
+                zf.writestr(f"setups_rechazados/{sid_r}_M5.png", render_trade_png(sc, "M5"))
+            except Exception:
+                pass
 
         # 3) CSV de deals históricos
         deals_buf = io.StringIO()

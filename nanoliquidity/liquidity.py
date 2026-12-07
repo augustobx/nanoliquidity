@@ -59,6 +59,10 @@ def evaluate_causal_sweep(
     """Valida causalmente si una vela barre el límite exterior de un nivel o zona desde el lado válido previo."""
     if level.available_from_utc > candle.open_time:
         return SweepEvidence(False, "NO_CROSS", candle.close, "Nivel aún no disponible en esta vela")
+    if level.expires_at_utc is not None and candle.close_time >= level.expires_at_utc:
+        return SweepEvidence(False, "EXPIRED", candle.close, "Nivel expirado antes de confirmación en esta vela")
+    if level.status in (LevelStatus.CONSUMED, LevelStatus.EXPIRED, LevelStatus.INVALIDATED):
+        return SweepEvidence(False, "NO_CROSS", candle.close, f"Nivel no disponible ({level.status.value})")
     if prev_candle is None:
         return SweepEvidence(False, "INSUFFICIENT_DATA", candle.close, "Sin vela previa para verificar lado causal")
 
@@ -230,6 +234,7 @@ def _restore_or_init_level(
     origin_session: str,
     operational_date: str,
     category: str,
+    liquidity_scope: str = "EXTERNAL",
     zone_low: float | None = None,
     zone_high: float | None = None,
     confirmed_at_utc: int | None = None,
@@ -258,6 +263,7 @@ def _restore_or_init_level(
             merged_labels=list(prev.merged_labels) if prev.merged_labels else [level_type],
             associated_setups=list(prev.associated_setups),
             category=category,
+            liquidity_scope=liquidity_scope,
             zone_low=zone_low if zone_low is not None else prev.zone_low,
             zone_high=zone_high if zone_high is not None else prev.zone_high,
             confirmed_at_utc=confirmed_at_utc or prev.confirmed_at_utc or formed_at_utc,
@@ -278,6 +284,7 @@ def _restore_or_init_level(
         status=LevelStatus.AVAILABLE,
         merged_labels=[level_type],
         category=category,
+        liquidity_scope=liquidity_scope,
         zone_low=zone_low if zone_low is not None else price,
         zone_high=zone_high if zone_high is not None else price,
         confirmed_at_utc=confirmed_at_utc or formed_at_utc,
@@ -350,6 +357,7 @@ def compute_m15_structural_and_equal_levels(
             origin_session=f"M15_ESTRUCTURA_{op_date}",
             operational_date=op_date,
             category="M15_STRUCTURE",
+            liquidity_scope="INTERNAL",
             zone_low=p.price,
             zone_high=p.price,
             confirmed_at_utc=p.confirmed_at_utc,
@@ -432,6 +440,63 @@ def compute_m15_structural_and_equal_levels(
     return out
 
 
+def compute_htf_swing_levels(
+    symbol: str,
+    bars: list[Bar],
+    timeframe: str,
+    now_utc: int,
+    existing_levels: dict[str, LiquidityLevel] | None = None,
+    ttl_hours: int = 72,
+) -> list[LiquidityLevel]:
+    """Calcula pivotes externos H1 o H4 causales (2+2) con disponibilidad post-confirmación y expiración."""
+    closed = [b for b in sorted(bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+    if len(closed) < 6:
+        return []
+    existing = existing_levels or {}
+    ttl_sec = ttl_hours * 3600
+    pivs = detect_pivots(closed, left=2, right=2, as_of_utc=now_utc)
+    out: list[LiquidityLevel] = []
+    for p in pivs:
+        exp_utc = p.confirmed_at_utc + ttl_sec
+        if now_utc - exp_utc > 24 * 3600:
+            continue
+        # Verificar si ya fue roto al cierre antes de confirmarse o expiró antes de ahora
+        broken_before_confirm = any(
+            (b.close > p.price + 1e-12 if p.kind == "HIGH" else b.close < p.price - 1e-12)
+            for b in closed
+            if p.bar_open_time < b.open_time and b.close_time <= p.confirmed_at_utc
+        )
+        if broken_before_confirm:
+            continue
+        ltype = f"{timeframe}_SWING_{p.kind}"
+        lid = f"{symbol}:{timeframe}_{'SH' if p.kind == 'HIGH' else 'SL'}:{p.bar_open_time}"
+        op_date = broker_operational_day(p.confirmed_at_utc)
+        lvl = _restore_or_init_level(
+            existing,
+            level_id=lid,
+            symbol=symbol,
+            level_type=ltype,
+            direction_side=p.kind,
+            price=p.price,
+            formed_at_utc=p.bar_open_time,
+            available_from_utc=p.confirmed_at_utc,
+            origin_session=f"{timeframe}_ESTRUCTURA_{op_date}",
+            operational_date=op_date,
+            category=f"{timeframe}_STRUCTURE",
+            liquidity_scope="EXTERNAL",
+            zone_low=p.price,
+            zone_high=p.price,
+            confirmed_at_utc=p.confirmed_at_utc,
+            expires_at_utc=exp_utc,
+            constituent_pivots=[{"price": p.price, "origin_utc": p.bar_open_time, "confirmed_utc": p.confirmed_at_utc}],
+        )
+        if now_utc >= exp_utc and lvl.status == LevelStatus.AVAILABLE:
+            lvl.status = LevelStatus.EXPIRED
+            lvl.expired_at_utc = exp_utc
+        out.append(lvl)
+    return out
+
+
 def compute_sessions_and_liquidity(
     symbol: str,
     m5_bars: list[Bar],
@@ -442,6 +507,8 @@ def compute_sessions_and_liquidity(
     m15_bars: list[Bar] | None = None,
     calendar_holidays: set[date] | None = None,
     cfg: dict[str, Any] | None = None,
+    h1_bars: list[Bar] | None = None,
+    h4_bars: list[Bar] | None = None,
 ) -> tuple[list[SessionRangeInfo], list[LiquidityLevel]]:
     """Calcula sesiones con integridad verificada (>=95%), PDH/PDL completos, swings M15 y Equal Highs/Lows."""
     closed_m5 = [b for b in sorted(m5_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
@@ -458,14 +525,19 @@ def compute_sessions_and_liquidity(
         by_op_day[broker_operational_day(b.open_time)].append(b)
 
     current_op_day = broker_operational_day(now_utc)
+    cur_op_dt = date.fromisoformat(current_op_day)
     prior_days = sorted(d for d in by_op_day.keys() if d < current_op_day)
+    active_daily_op_str = ""
     for op_str in reversed(prior_days):
         day_bars = by_op_day[op_str]
         op_dt = date.fromisoformat(op_str)
+        # Impedir reutilizar jornadas antiguas (>4 días calendario) como PDH/PDL del día anterior
+        if (cur_op_dt - op_dt).days > 4:
+            break
         is_hol, _o_u, _c_u, exp_m5, _rsn = expected_operational_day_window_utc(symbol, op_dt, calendar_holidays)
         if is_hol or exp_m5 <= 0:
             continue
-        # Exigir cobertura real >= 80% de la jornada programada (adiós criterio mínimo de 12 velas)
+        # Exigir cobertura real >= 80% de la jornada programada
         min_req_m5 = max(36, int(round(0.80 * exp_m5)))
         if len(day_bars) < min_req_m5:
             continue
@@ -473,24 +545,38 @@ def compute_sessions_and_liquidity(
         pdh = max(b.high for b in day_bars)
         pdl = min(b.low for b in day_bars)
         formed_at = day_bars[-1].close_time
+        exp_daily = formed_at + 96 * 3600
+        active_daily_op_str = op_str
         for ltype, dside, price in (("PDH", "HIGH", pdh), ("PDL", "LOW", pdl)):
             lid = f"{symbol}:{ltype}:{op_str}"
-            raw_levels.append(
-                _restore_or_init_level(
-                    existing,
-                    level_id=lid,
-                    symbol=symbol,
-                    level_type=ltype,
-                    direction_side=dside,
-                    price=price,
-                    formed_at_utc=formed_at,
-                    available_from_utc=formed_at,
-                    origin_session=f"DIA_PREVIO_{op_str}",
-                    operational_date=op_str,
-                    category="DAILY",
-                )
+            lvl_daily = _restore_or_init_level(
+                existing,
+                level_id=lid,
+                symbol=symbol,
+                level_type=ltype,
+                direction_side=dside,
+                price=price,
+                formed_at_utc=formed_at,
+                available_from_utc=formed_at,
+                origin_session=f"DIA_PREVIO_{op_str}",
+                operational_date=op_str,
+                category="DAILY",
+                liquidity_scope="EXTERNAL",
+                expires_at_utc=exp_daily,
             )
+            if now_utc >= exp_daily and lvl_daily.status == LevelStatus.AVAILABLE:
+                lvl_daily.status = LevelStatus.EXPIRED
+                lvl_daily.expired_at_utc = exp_daily
+            raw_levels.append(lvl_daily)
         break
+    # Caducar explícitamente cualquier PDH/PDL previo desplazado o vencido en el diccionario persistido
+    for old_lv in existing.values():
+        if old_lv.symbol == symbol and old_lv.category == "DAILY" and old_lv.status == LevelStatus.AVAILABLE:
+            if (active_daily_op_str and old_lv.operational_date < active_daily_op_str) or (
+                old_lv.expires_at_utc is not None and now_utc >= old_lv.expires_at_utc
+            ):
+                old_lv.status = LevelStatus.EXPIRED
+                old_lv.expired_at_utc = old_lv.expired_at_utc or now_utc
 
     # 2) Sesiones estratégicas (Asia, Londres, Nueva York) con cobertura >= 95% de barras esperadas
     now_dt_utc = datetime.fromtimestamp(now_utc, tz=UTC)
@@ -659,6 +745,12 @@ def compute_sessions_and_liquidity(
         )
         raw_levels.extend(m15_lvls)
 
+    # 5) Pivotes externos H1 y H4 para modelos SMC / ICT (disponibles tras confirmación 2+2)
+    if h1_bars:
+        raw_levels.extend(compute_htf_swing_levels(symbol, h1_bars, "H1", now_utc, existing, ttl_hours=72))
+    if h4_bars:
+        raw_levels.extend(compute_htf_swing_levels(symbol, h4_bars, "H4", now_utc, existing, ttl_hours=168))
+
     consolidated = consolidate_levels_within_ticks(raw_levels, tick_size=tick_size, max_ticks=consolidate_ticks)
     sessions.sort(key=lambda s: s.start_utc)
     return sessions, consolidated
@@ -673,7 +765,7 @@ def consolidate_levels_within_ticks(
     if not levels:
         return []
     tol = max_ticks * tick_size + 1e-12
-    cat_rank = {"DAILY": 4, "SESSION": 3, "M15_EQUAL_LEVELS": 2, "M15_STRUCTURE": 1}
+    cat_rank = {"H4_STRUCTURE": 6, "DAILY": 5, "H1_STRUCTURE": 4, "SESSION": 3, "M15_EQUAL_LEVELS": 2, "M15_STRUCTURE": 1}
     status_priority = {
         LevelStatus.INVALIDATED: 5,
         LevelStatus.CONSUMED: 4,

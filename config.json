@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
+  "version": "1.3.1",
   "operational_mode": "MONITOR_ONLY",
   "broker": "Pepperstone",
   "account_type_required": "DEMO",
@@ -35,6 +35,30 @@
     "NASDAQ_OPENING_RANGE": {
       "enabled": true,
       "magic": 26120103,
+      "symbol": "NAS100",
+      "max_positions": 1
+    },
+    "XAUUSD_SMC_REVERSAL": {
+      "enabled": true,
+      "magic": 26130101,
+      "symbol": "XAUUSD",
+      "max_positions": 1
+    },
+    "XAUUSD_SMC_CONTINUATION": {
+      "enabled": true,
+      "magic": 26130102,
+      "symbol": "XAUUSD",
+      "max_positions": 1
+    },
+    "NAS100_SMC_REVERSAL": {
+      "enabled": true,
+      "magic": 26130103,
+      "symbol": "NAS100",
+      "max_positions": 1
+    },
+    "NAS100_SMC_CONTINUATION": {
+      "enabled": true,
+      "magic": 26130104,
       "symbol": "NAS100",
       "max_positions": 1
     }
@@ -98,6 +122,21 @@
     "entry_end_ny": "16:00",
     "retest_window_minutes": 15,
     "require_full_or_bars": true
+  },
+  "strategy_smc": {
+    "atr_period": 14,
+    "displacement_min_atr": 1.0,
+    "pivot_left": 2,
+    "pivot_right": 2,
+    "min_net_rr": 2.0,
+    "reversal_sweep_to_mss_bars": 6,
+    "mss_to_fvg_bars": 3,
+    "bos_to_fvg_bars": 3,
+    "limit_expiry_m5_bars": 12,
+    "zone_ttl_hours": 24,
+    "fvg_entry_ratio": 0.5,
+    "nas100_entry_start_ny": "09:30",
+    "nas100_entry_end_ny": "16:00"
   },
   "news": {
     "block_before_minutes": 15,

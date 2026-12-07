@@ -13,7 +13,7 @@ from typing import Any
 
 from .clock import Clock, RealClock
 from .db import Database
-from .models import CloseReason, ENGINE_VERSION, ModalityId, Side, SymbolSpec
+from .models import CloseReason, ENGINE_VERSION, ModalityId, SMC_MODALITIES, Side, SymbolSpec
 from .mt5_gateway import MT5Gateway, RETCODE_DESCRIPTIONS
 from .risk import RiskBudgetManager, TradePlan
 from .time_utils import (
@@ -28,6 +28,10 @@ NANOLIQUIDITY_MAGICS: dict[int, str] = {
     26120101: ModalityId.GOLD_LIQUIDITY_TREND.value,
     26120102: ModalityId.GOLD_LIQUIDITY_FREE.value,
     26120103: ModalityId.NASDAQ_OPENING_RANGE.value,
+    26130101: ModalityId.XAUUSD_SMC_REVERSAL.value,
+    26130102: ModalityId.XAUUSD_SMC_CONTINUATION.value,
+    26130103: ModalityId.NAS100_SMC_REVERSAL.value,
+    26130104: ModalityId.NAS100_SMC_CONTINUATION.value,
 }
 
 
@@ -156,24 +160,35 @@ def resolve_effective_weekly_close(
     )
 
 
+_MQL5_SESS_CACHE: dict[str, Any] = {"ts": -999.0, "symbols": {}}
+
+
 def _read_mql5_session_close(symbol: str, weekday_ny: int) -> str | None:
-    base = Path.home() / "AppData" / "Roaming" / "MetaQuotes" / "Terminal"
-    if not base.exists():
-        return None
-    for term_dir in base.iterdir():
-        cand = term_dir / "MQL5" / "Files" / "nanoliquidity_sessions.json"
-        if not cand.exists():
-            continue
-        try:
-            data = json.loads(cand.read_text(encoding="utf-8-sig"))
-            sym_map = (data.get("symbols") or {}).get(symbol) or {}
-            # MQL5 DayOfWeek: Sun=0..Sat=6; Python weekday(): Mon=0..Sun=6
-            mql_dow = str((weekday_ny + 1) % 7)
-            val = sym_map.get(mql_dow)
-            if isinstance(val, str) and ":" in val:
-                return val
-        except Exception:
-            continue
+    now_m = time.monotonic()
+    if (now_m - float(_MQL5_SESS_CACHE["ts"])) > 30.0:
+        merged_symbols: dict[str, dict[str, Any]] = {}
+        base = Path.home() / "AppData" / "Roaming" / "MetaQuotes" / "Terminal"
+        if base.exists():
+            for term_dir in base.iterdir():
+                cand = term_dir / "MQL5" / "Files" / "nanoliquidity_sessions.json"
+                if not cand.exists():
+                    continue
+                try:
+                    data = json.loads(cand.read_text(encoding="utf-8-sig"))
+                    for sym_k, sym_v in (data.get("symbols") or {}).items():
+                        if isinstance(sym_v, dict) and sym_k not in merged_symbols:
+                            merged_symbols[str(sym_k)] = sym_v
+                except Exception:
+                    continue
+        _MQL5_SESS_CACHE["symbols"] = merged_symbols
+        _MQL5_SESS_CACHE["ts"] = now_m
+
+    sym_map = _MQL5_SESS_CACHE["symbols"].get(symbol) or {}
+    # MQL5 DayOfWeek: Sun=0..Sat=6; Python weekday(): Mon=0..Sun=6
+    mql_dow = str((weekday_ny + 1) % 7)
+    val = sym_map.get(mql_dow)
+    if isinstance(val, str) and ":" in val:
+        return val
     return None
 
 
@@ -546,7 +561,8 @@ class ExecutionManager:
         fill_rr = round(actual_net_tp_usd / actual_risk_usd, 4) if actual_risk_usd > 0 else 0.0
 
         max_risk = float(self.cfg["risk"]["max_risk_per_trade_usd"])
-        min_rr = float(self.cfg["risk"]["min_net_rr"])
+        is_smc = modality in SMC_MODALITIES
+        min_rr = float((self.cfg.get("strategy_smc") or {}).get("min_net_rr", 2.0)) if is_smc else float(self.cfg["risk"]["min_net_rr"])
         post_fill_adjusted = False
 
         if actual_risk_usd > max_risk + 1e-6:
@@ -695,6 +711,13 @@ class ExecutionManager:
         sl_audit = getattr(plan, "sl_audit", None) or context_snapshot.get("sl_audit") or {}
         setup_type = str(context_snapshot.get("setup_type") or ("NASDAQ_OPENING_RANGE" if modality == ModalityId.NASDAQ_OPENING_RANGE.value else ""))
         interm_refs = getattr(plan, "intermediate_structural_refs", None) or context_snapshot.get("intermediate_refs") or []
+        tp_method = str(getattr(plan, "tp_method", "FIXED_4R") or "FIXED_4R")
+        order_tk = context_snapshot.get("order_ticket") or getattr(pos_obj, "ticket", None)
+        limit_emitted = context_snapshot.get("limit_emitted_utc")
+        target_liq_id = plan.target_level.level_id if plan.target_level else str(context_snapshot.get("target_liquidity_id") or "")
+        h4_bias = str(context_snapshot.get("h4_bias") or "")
+        h1_bias = str(context_snapshot.get("h1_bias") or "")
+        m15_bias = str(context_snapshot.get("m15_bias") or "")
 
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -705,8 +728,9 @@ class ExecutionManager:
                     sl_current, tp_current, expected_rr, fill_rr, risk_usd,
                     status, session_name, entry_reason, setup_id, context_snapshot_json, updated_utc,
                     signal_time_msc, request_time_msc, broker_arrival_time_msc, fill_time_msc,
-                    sl_tp_active_from_msc, sl_audit_json, post_fill_adjusted, setup_type, intermediate_refs_json, engine_version
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sl_tp_active_from_msc, sl_audit_json, post_fill_adjusted, setup_type, intermediate_refs_json,
+                    tp_method, order_ticket, limit_emitted_utc, target_liquidity_id, h4_bias, h1_bias, m15_bias, engine_version
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pos_id,
@@ -740,6 +764,13 @@ class ExecutionManager:
                     1 if post_fill_adjusted else 0,
                     setup_type,
                     json.dumps(interm_refs, ensure_ascii=False, default=str),
+                    tp_method,
+                    order_tk,
+                    limit_emitted,
+                    target_liq_id,
+                    h4_bias,
+                    h1_bias,
+                    m15_bias,
                     ENGINE_VERSION,
                 ),
             )
@@ -841,6 +872,7 @@ class ExecutionManager:
 
         nl_open = {int(p.identifier): p for p in mt5_positions if int(p.magic) in NANOLIQUIDITY_MAGICS}
         self._reconcile_pending_attempts(nl_open, now_utc)
+        self._reconcile_pending_limit_orders(nl_open, now_utc)
 
         db_open = self.db.query_all("SELECT * FROM positions WHERE status='OPEN'")
         db_open_ids = {int(r["position_id"]) for r in db_open}
@@ -1042,6 +1074,398 @@ class ExecutionManager:
                     symbol=str(row["symbol"]),
                     detail={"position_id": pid, "net_pnl": net, "close_reason": close_reason, "excursion_coverage": exc["coverage"]},
                 )
+
+    def place_pending_limit_order(
+        self,
+        *,
+        modality: str,
+        setup_id: str,
+        plan: TradePlan,
+        spec: SymbolSpec,
+        expiry_utc: int,
+        session_name: str,
+        entry_reason: str,
+        context_snapshot: dict[str, Any],
+        equity_usd: float,
+        now_utc: int,
+    ) -> tuple[bool, str, int | None]:
+        """Emite orden BUY LIMIT / SELL LIMIT en DEMO o Broker Virtual con reserva atómica de riesgo."""
+        magic = self._magic_for_modality(modality)
+        attempt_id = f"LIM-{modality[:6]}-{uuid.uuid4().hex[:8]}"
+
+        dup = self.db.query_one(
+            """
+            SELECT order_ticket, state FROM orders
+            WHERE setup_id = ? AND modality = ? AND order_kind = 'LIMIT' AND state IN ('PLACED', 'FILLED')
+            """,
+            (setup_id, modality),
+        )
+        if dup is not None:
+            return False, f"Orden limit duplicada bloqueada ({dup['order_ticket']})", None
+
+        reserved_ok, reservation_id, res_msg = self.budget_mgr.try_reserve_atomic(
+            modality=modality,
+            setup_id=setup_id,
+            symbol=plan.symbol,
+            amount_usd=plan.reserved_risk_usd,
+            equity_usd=equity_usd,
+            now_utc=now_utc,
+        )
+        if not reserved_ok or reservation_id is None:
+            return False, res_msg, None
+
+        is_buy = plan.direction == Side.BUY
+        order_type = 2 if is_buy else 3  # ORDER_TYPE_BUY_LIMIT / ORDER_TYPE_SELL_LIMIT
+        filling = self.gw.resolve_filling_mode(spec)
+        req_signal_msc = int(context_snapshot.get("signal_time_msc") or (int(now_utc) * 1000))
+        req_time_msc = int(round(self.clock.now_utc() * 1000))
+        req: dict[str, Any] = {
+            "action": 5,  # TRADE_ACTION_PENDING
+            "symbol": spec.broker_symbol,
+            "volume": plan.volume,
+            "type": order_type,
+            "price": plan.entry_price,
+            "sl": plan.sl_price,
+            "tp": plan.tp_price,
+            "magic": magic,
+            "comment": f"NL:SMC:{modality[-6:]}",
+            "type_time": 1,  # ORDER_TIME_SPECIFIED
+            "expiration": int(expiry_utc),
+            "type_filling": filling,
+            "signal_time_msc": req_signal_msc,
+            "risk_usd": plan.reserved_risk_usd,
+        }
+        ctx_full = dict(context_snapshot or {})
+        ctx_full["limit_emitted_utc"] = int(now_utc)
+        ctx_full["target_liquidity_id"] = plan.target_level.level_id if plan.target_level else ""
+
+        chk = self.gw.order_check(req)
+        if chk is None or int(getattr(chk, "retcode", -1)) != 0:
+            rc = getattr(chk, "retcode", None)
+            msg = f"LIMIT ORDER_CHECK falló: retcode={rc}"
+            self.budget_mgr.release_reservation(reservation_id, "RELEASED")
+            self.db.log_audit("WARN", "LIMIT_ORDER_REJECTED", msg, modality=modality, symbol=plan.symbol)
+            return False, msg, None
+
+        res = self.gw.order_send(req)
+        retcode = int(getattr(res, "retcode", -1)) if res is not None else -1
+        order_tk = int(getattr(res, "order", 0) or 0) if res is not None else 0
+        if res is None or retcode not in (10008, 10009) or order_tk <= 0:
+            desc = RETCODE_DESCRIPTIONS.get(retcode, f"Retcode {retcode}")
+            self.budget_mgr.release_reservation(reservation_id, "RELEASED")
+            self.db.log_audit("WARN", "LIMIT_ORDER_REJECTED", f"Orden LIMIT rechazada: {desc}", modality=modality, symbol=plan.symbol)
+            return False, desc, None
+
+        ctx_full["order_ticket"] = order_tk
+        raw_meta = {
+            "tp_limit_price": plan.tp_price,
+            "target_level_type": plan.target_level.level_type if plan.target_level else "",
+            "tp_method": plan.tp_method,
+            "expected_rr": plan.expected_rr,
+            "risk_usd": plan.reserved_risk_usd,
+            "commission_usd": plan.commission_usd,
+            "swap_usd": plan.swap_usd,
+            "sl_audit": plan.sl_audit,
+        }
+        now_iso = self.clock.iso_now()
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO orders(
+                    order_ticket, attempt_id, modality, magic, symbol, direction, volume,
+                    requested_price, sl_price, tp_price, state, created_utc, updated_utc, raw_json,
+                    order_kind, expiry_utc, reservation_id, setup_id, session_name, entry_reason,
+                    context_snapshot_json, engine_version
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLACED', ?, ?, ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    order_tk, attempt_id, modality, magic, plan.symbol, plan.direction.value, plan.volume,
+                    plan.entry_price, plan.sl_price, plan.tp_price, now_iso, now_iso,
+                    json.dumps(raw_meta, ensure_ascii=False, default=str),
+                    int(expiry_utc), reservation_id, setup_id, session_name, entry_reason,
+                    json.dumps(ctx_full, ensure_ascii=False, default=str), ENGINE_VERSION,
+                ),
+            )
+            conn.execute(
+                "UPDATE setups SET state=?, order_ticket=?, limit_emitted_utc=?, updated_utc=? WHERE setup_id=?",
+                ("PENDING_LIMIT_EMITTED", order_tk, int(now_utc), now_iso, setup_id),
+            ) if self._has_setup_column("order_ticket") else conn.execute(
+                "UPDATE setups SET state=?, updated_utc=? WHERE setup_id=?",
+                ("PENDING_LIMIT_EMITTED", now_iso, setup_id),
+            )
+        self.db.log_audit(
+            "INFO",
+            "LIMIT_ORDER_PLACED",
+            f"Orden {plan.direction.value} LIMIT #{order_tk} emitida @ {plan.entry_price} (SL={plan.sl_price}, TP={plan.tp_price}, RR={plan.expected_rr:.2f}R)",
+            modality=modality,
+            symbol=plan.symbol,
+            detail={"order_ticket": order_tk, "expiry_utc": expiry_utc, "risk_usd": plan.reserved_risk_usd},
+        )
+        return True, f"Orden {plan.direction.value} LIMIT #{order_tk} colocada @ {plan.entry_price}", order_tk
+
+    def _has_setup_column(self, col: str) -> bool:
+        cols = {str(r["name"]) for r in self.db.query_all("PRAGMA table_info(setups)")}
+        return col in cols
+
+    def cancel_pending_limit_order(self, order_ticket: int, reason: str, now_utc: int, is_expired: bool = False) -> bool:
+        """Cancela una orden limit pendiente y libera su reserva de riesgo atómicamente.
+
+        Nota sobre ejecución real (DEMO/LIVE): el envío de TRADE_ACTION_REMOVE depende de la
+        confirmación del broker y puede competir temporalmente con un fill en curso; si la orden
+        ya se ejecutó antes de confirmarse la cancelación, se reconcilia como posición abierta.
+        """
+        row = self.db.query_one("SELECT * FROM orders WHERE order_ticket=? AND order_kind='LIMIT'", (int(order_ticket),))
+        if row is None or str(row["state"]) != "PLACED":
+            return False
+        res = self.gw.order_send({"action": 8, "order": int(order_ticket), "symbol": str(row["symbol"]), "comment": reason})
+        rc = int(getattr(res, "retcode", -1)) if res is not None else -1
+
+        # En ejecución diferida por latencia (10008), registrar solicitud y esperar confirmación en reconciliación
+        if rc == 10008:
+            now_iso = self.clock.iso_now()
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE orders SET cancel_reason=?, updated_utc=? WHERE order_ticket=? AND state='PLACED'",
+                    (f"Cancelación pendiente confirmación broker: {reason}", now_iso, int(order_ticket)),
+                )
+            self.db.log_audit(
+                "INFO",
+                "LIMIT_ORDER_CANCEL_REQUESTED",
+                f"Cancelación de LIMIT #{order_ticket} en tránsito (puede competir con fill): {reason}",
+                modality=str(row["modality"]),
+                symbol=str(row["symbol"]),
+            )
+            return False
+
+        # Verificar si la orden realmente llenó en una carrera de latencia antes de marcar cancelación
+        tk_int = int(order_ticket)
+        open_pos = {int(getattr(p, "identifier", getattr(p, "ticket", 0))) for p in (self.gw.positions_get() or [])}
+        if tk_int in open_pos:
+            self.db.log_audit(
+                "WARN",
+                "CANCEL_LOST_RACE_TO_FILL",
+                f"LIMIT #{tk_int} se ejecutó antes de confirmarse cancelación ({reason}); se conserva posición.",
+                modality=str(row["modality"]),
+                symbol=str(row["symbol"]),
+            )
+            return False
+        start_dt = datetime.fromtimestamp(max(0, int(now_utc) - 86400), tz=UTC)
+        end_dt = datetime.fromtimestamp(int(now_utc) + 3600, tz=UTC)
+        deals = self.gw.history_deals_get(start_dt, end_dt, position_id=tk_int) or []
+        if any(int(getattr(d, "entry", -1)) == 0 for d in deals):
+            self.db.log_audit(
+                "WARN",
+                "CANCEL_LOST_RACE_TO_FILL",
+                f"LIMIT #{tk_int} dejó deal de apertura previo a cancelación ({reason}); se reconciliará como FILLED.",
+                modality=str(row["modality"]),
+                symbol=str(row["symbol"]),
+            )
+            return False
+
+        # Si ya no existe como orden ni como fill confirmado en broker/virtual, marcar estado terminal y liberar reserva
+        broker_orders = {int(getattr(o, "order", getattr(o, "ticket", 0))) for o in (self.gw.orders_get() or [])}
+        if rc in (10009, 10010) or tk_int not in broker_orders:
+            new_st = "EXPIRED" if is_expired else "CANCELLED"
+            setup_st = "SETUP_EXPIRED" if is_expired else "SETUP_INVALIDATED"
+            rej_code = "PENDING_ORDER_EXPIRED" if is_expired else "PENDING_ORDER_CANCELLED"
+            now_iso = self.clock.iso_now()
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE orders SET state=?, cancel_reason=?, updated_utc=? WHERE order_ticket=?",
+                    (new_st, reason, now_iso, tk_int),
+                )
+                conn.execute(
+                    "UPDATE setups SET state=?, rejection_code=?, reason=?, updated_utc=? WHERE setup_id=?",
+                    (setup_st, rej_code, reason, now_iso, str(row.get("setup_id") or "")),
+                )
+            res_id = str(row.get("reservation_id") or "")
+            if res_id:
+                self.budget_mgr.release_reservation(res_id, "RELEASED")
+            self.db.log_audit(
+                "INFO",
+                f"LIMIT_ORDER_{new_st}",
+                f"Orden LIMIT #{order_ticket} {new_st.lower()}: {reason}",
+                modality=str(row["modality"]),
+                symbol=str(row["symbol"]),
+            )
+            return True
+        return False
+
+    def _reconcile_pending_limit_orders(self, nl_open: dict[int, Any], now_utc: int) -> None:
+        """Reconcilia órdenes BUY/SELL LIMIT colocadas: fills, fills+cierres rápidos, expiraciones y cancelaciones."""
+        placed_rows = self.db.query_all("SELECT * FROM orders WHERE order_kind='LIMIT' AND state='PLACED'")
+        if not placed_rows:
+            return
+        broker_orders = {int(getattr(o, "order", getattr(o, "ticket", 0))): o for o in (self.gw.orders_get() or [])}
+        vb_orders_by_tk = {int(getattr(o, "order", 0)): o for o in (getattr(self.gw, "orders", []) or [])}
+
+        for row in placed_rows:
+            tk = int(row["order_ticket"])
+            mod = str(row["modality"])
+            sym = str(row["symbol"])
+            res_id = str(row.get("reservation_id") or "")
+            setup_id = str(row.get("setup_id") or "")
+            raw_meta = json.loads(row.get("raw_json") or "{}")
+            ctx_snap = json.loads(row.get("context_snapshot_json") or "{}")
+            spec = self.gw.ensure_symbol(sym)
+            if spec is None:
+                continue
+
+            # 1) Posición abierta proveniente de esta orden limit
+            pos_obj = next((p for p in nl_open.values() if int(p.ticket) == tk or int(p.identifier) == tk), None)
+            plan_stub = self._build_limit_plan_stub(row, raw_meta)
+            if pos_obj is not None and plan_stub is not None:
+                fill_px = float(pos_obj.price_open)
+                fill_ms = int(getattr(pos_obj, "fill_time_msc", now_utc * 1000))
+                now_iso = self.clock.iso_now()
+                with self.db.transaction(immediate=True) as conn:
+                    conn.execute(
+                        "UPDATE orders SET state='FILLED', fill_price=?, fill_time_msc=?, updated_utc=? WHERE order_ticket=?",
+                        (fill_px, fill_ms, now_iso, tk),
+                    )
+                    conn.execute(
+                        "UPDATE setups SET state='POSITION_OPEN', updated_utc=? WHERE setup_id=?",
+                        (now_iso, setup_id),
+                    )
+                self._verify_and_remediate_post_fill(
+                    modality=mod,
+                    magic=int(row["magic"]),
+                    spec=spec,
+                    pos_obj=pos_obj,
+                    plan=plan_stub,
+                    reservation_id=res_id,
+                    session_name=str(row.get("session_name") or ""),
+                    entry_reason=str(row.get("entry_reason") or ""),
+                    setup_id=setup_id,
+                    context_snapshot=ctx_snap,
+                    now_utc=now_utc,
+                )
+                continue
+
+            # 2) Orden aún vigente en el broker/virtual
+            if tk in broker_orders:
+                exp_u = int(row.get("expiry_utc") or 0)
+                if exp_u > 0 and now_utc >= exp_u:
+                    self.cancel_pending_limit_order(tk, f"Orden LIMIT expirada ({exp_u})", now_utc, is_expired=True)
+                continue
+
+            # 3) No está en broker_orders ni abierta: revisar si se ejecutó y cerró inmediatamente entre ciclos
+            start_dt = datetime.fromtimestamp(max(0, now_utc - 86400), tz=UTC)
+            end_dt = datetime.fromtimestamp(now_utc + 3600, tz=UTC)
+            deals = self.gw.history_deals_get(start_dt, end_dt, position_id=tk) or []
+            ins = [d for d in deals if int(d.entry) == 0]
+            outs = [d for d in deals if int(d.entry) in (1, 3)]
+            if ins and outs and plan_stub is not None:
+                in_d = ins[0]
+                fill_ms = int(getattr(in_d, "time_msc", mt5_server_ts_to_utc(int(in_d.time)) * 1000))
+                now_iso = self.clock.iso_now()
+                with self.db.transaction(immediate=True) as conn:
+                    conn.execute(
+                        "UPDATE orders SET state='FILLED', fill_price=?, fill_time_msc=?, updated_utc=? WHERE order_ticket=?",
+                        (float(in_d.price), fill_ms, now_iso, tk),
+                    )
+                fake_pos = type(
+                    "ClosedLimitPos",
+                    (),
+                    {
+                        "identifier": tk,
+                        "ticket": tk,
+                        "time": int(in_d.time),
+                        "open_time_msc": fill_ms,
+                        "fill_time_msc": fill_ms,
+                        "sl_tp_active_from_msc": fill_ms,
+                        "signal_time_msc": ctx_snap.get("signal_time_msc"),
+                        "request_time_msc": fill_ms,
+                        "broker_arrival_time_msc": fill_ms,
+                        "sl": plan_stub.sl_price,
+                        "tp": plan_stub.tp_price,
+                    },
+                )()
+                self._record_open_position(
+                    fake_pos,
+                    mod,
+                    plan_stub,
+                    float(in_d.price),
+                    float(in_d.volume),
+                    plan_stub.expected_rr,
+                    plan_stub.reserved_risk_usd,
+                    str(row.get("session_name") or ""),
+                    str(row.get("entry_reason") or ""),
+                    setup_id,
+                    ctx_snap,
+                    res_id,
+                )
+                continue
+
+            # 4) Expirada o rechazada en el broker/virtual -> liberar reserva de riesgo
+            vb_o = vb_orders_by_tk.get(tk)
+            vb_st = str(getattr(vb_o, "state", "")) if vb_o is not None else ""
+            vb_rsn = str(getattr(vb_o, "cancel_reason", "")) if vb_o is not None else ""
+            exp_u = int(row.get("expiry_utc") or 0)
+            is_exp = (vb_st == "EXPIRED") or (exp_u > 0 and now_utc >= exp_u and vb_st != "CANCELLED")
+            final_st = "EXPIRED" if is_exp else "CANCELLED"
+            reason = vb_rsn or ("Orden LIMIT expirada por ventana M5" if is_exp else "Orden LIMIT cancelada/rechazada")
+            now_iso = self.clock.iso_now()
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE orders SET state=?, cancel_reason=?, updated_utc=? WHERE order_ticket=?",
+                    (final_st, reason, now_iso, tk),
+                )
+                conn.execute(
+                    "UPDATE setups SET state=?, rejection_code=?, reason=?, updated_utc=? WHERE setup_id=?",
+                    ("SETUP_EXPIRED" if is_exp else "SETUP_INVALIDATED", "PENDING_ORDER_EXPIRED" if is_exp else "PENDING_ORDER_CANCELLED", reason, now_iso, setup_id),
+                )
+            if res_id:
+                self.budget_mgr.release_reservation(res_id, "RELEASED")
+
+    @staticmethod
+    def _build_limit_plan_stub(row: dict[str, Any], raw_meta: dict[str, Any]) -> TradePlan | None:
+        from .models import LiquidityLevel
+        from .risk import TradePlan
+        try:
+            direction = Side(str(row["direction"]))
+            tp_lim = raw_meta.get("tp_limit_price", row.get("tp_price"))
+            dummy_target = LiquidityLevel(
+                level_id=str(json.loads(row.get("context_snapshot_json") or "{}").get("target_liquidity_id") or "SMC_TARGET"),
+                symbol=str(row["symbol"]),
+                level_type=str(raw_meta.get("target_level_type") or "EXT_LIQUIDITY"),
+                direction_side="HIGH" if direction == Side.BUY else "LOW",
+                price=float(tp_lim),
+                formed_at_utc=0,
+                available_from_utc=0,
+                origin_session="",
+                operational_date="",
+            ) if tp_lim is not None else None
+            risk_u = float(raw_meta.get("risk_usd") or 25.0)
+            exp_rr = float(raw_meta.get("expected_rr") or 2.0)
+            return TradePlan(
+                approved=True,
+                reason="Plan limit SMC reconstruido",
+                symbol=str(row["symbol"]),
+                direction=direction,
+                entry_price=float(row["requested_price"]),
+                sl_price=float(row["sl_price"]),
+                tp_price=float(row["tp_price"]),
+                target_level=dummy_target,
+                volume=float(row["volume"]),
+                risk_usd=risk_u,
+                reserved_risk_usd=risk_u,
+                gross_tp_usd=risk_u * exp_rr,
+                net_tp_usd=risk_u * exp_rr,
+                expected_rr=exp_rr,
+                commission_usd=float(raw_meta.get("commission_usd") or 0.0),
+                slippage_reserve_usd=0.0,
+                estimated_swap_usd=float(raw_meta.get("swap_usd") or 0.0),
+                spread_ticks=0.0,
+                margin_required_usd=0.0,
+                swap_is_estimate=False,
+                tp_method=str(raw_meta.get("tp_method") or "STRUCTURAL_SMC"),
+                tp_limit_price=float(tp_lim) if tp_lim is not None else None,
+                swap_usd=float(raw_meta.get("swap_usd") or 0.0),
+                sl_audit=dict(raw_meta.get("sl_audit") or {}),
+            )
+        except Exception:
+            return None
 
     def _reconcile_pending_attempts(self, nl_open: dict[int, Any], now_utc: int) -> None:
         """Reconcilia órdenes diferidas por latencia (PENDING_FILL) una vez arribadas al broker."""

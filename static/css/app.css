@@ -800,4 +800,5 @@ html, body {
   border: 1px solid var(--border-subtle);
   font-size: 12.5px;
 }
+.nl-audit-item { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .nl-audit-item strong { display: block; font-size: 11px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 2px; }

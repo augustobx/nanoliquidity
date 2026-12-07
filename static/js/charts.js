@@ -165,8 +165,13 @@
     }
 
     el.innerHTML = "";
-    const ov = Object.assign({ levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true }, overlays || {});
-    const tc = themeColors();
+    const ov = Object.assign({
+      levels: true, m15Swings: true, eqZones: true, consumedLevels: false,
+      sessions: true, orb: true, pivots: true, setups: true,
+      smcStructure: true, smcFvg: true, smcOb: true, smcPremiumDiscount: true, smcOrders: true
+    }, overlays || {});
+    // Gráficos SMC y de auditoría mantienen tema claro (#FFFFFF) y letras negras (#0A0D14)
+    const tc = { bg: "#FFFFFF", text: "#0A0D14", grid: "#F1F5F9", border: "#CBD5E1" };
     const chartH = el.clientHeight > 220 ? el.clientHeight : 520;
 
     const chart = window.LightweightCharts.createChart(el, {
@@ -255,6 +260,83 @@
       candleSeries.attachPrimitive(new TradeBoxesPrimitive(chart, candleSeries, eqZoneBoxes));
     }
 
+    // 1b) Zonas SMC (FVG y Order Blocks) y Dealing Range (Premium / Discount / OTE)
+    const smcBoxes = [];
+    (payload.smc_zones || []).slice(0, 40).forEach((z) => {
+      const zKind = String(z.zone_kind || "FVG");
+      if (zKind === "FVG" && !ov.smcFvg) return;
+      if (zKind === "OB" && !ov.smcOb) return;
+      const zSt = String(z.status || "AVAILABLE");
+      const isTerm = zSt === "MITIGATED" || zSt === "INVALIDATED" || zSt === "EXPIRED";
+      if (isTerm && !ov.consumedLevels && zKind === "FVG") {
+        // Mostrar igualmente las zonas mitigadas/vencidas diferenciadas visualmente si SMC está activo
+      }
+      const zAvail = Number(z.available_from_utc || minBarT0);
+      if (zAvail > maxBarT0) return;
+      const zEndRaw = z.mitigated_at_utc || z.invalidated_at_utc || z.expired_at_utc || maxBarT0;
+      const t0 = nearestBarTime(bars, Math.max(minBarT0, zAvail));
+      const t1 = Math.max(t0 + 60, nearestBarTime(bars, Math.min(maxBarT0, Number(zEndRaw))));
+      let fill = zKind === "FVG" ? "rgba(13, 148, 136, 0.16)" : "rgba(124, 58, 237, 0.16)";
+      let stroke = zKind === "FVG" ? "#0D9488" : "#7C3AED";
+      if (zSt === "PARTIALLY_MITIGATED") { fill = "rgba(217, 119, 6, 0.16)"; stroke = "#B45309"; }
+      else if (zSt === "MITIGATED") { fill = "rgba(100, 116, 139, 0.10)"; stroke = "#64748B"; }
+      else if (zSt === "INVALIDATED") { fill = "rgba(220, 38, 38, 0.08)"; stroke = "#DC2626"; }
+      else if (zSt === "EXPIRED") { fill = "rgba(148, 163, 184, 0.07)"; stroke = "#94A3B8"; }
+      smcBoxes.push({
+        tStart: t0,
+        tEnd: t1,
+        p1: Number(z.zone_low),
+        p2: Number(z.zone_high),
+        fill: fill,
+        stroke: stroke,
+        label: zKind + " " + z.direction + " (" + zSt + ")",
+      });
+    });
+    if (ov.smcPremiumDiscount && payload.dealing_range) {
+      const dr = payload.dealing_range;
+      if (dr.range_high != null) addLine(dr.range_high, "DR High (Premium)", "#DC2626", 3);
+      if (dr.equilibrium != null) addLine(dr.equilibrium, "Equilibrium 50%", "#0F172A", 2);
+      if (dr.range_low != null) addLine(dr.range_low, "DR Low (Discount)", "#059669", 3);
+      if (dr.ote_buy_low != null && dr.ote_buy_high != null) {
+        smcBoxes.push({
+          tStart: minBarT0,
+          tEnd: maxBarT0,
+          p1: Number(dr.ote_buy_low),
+          p2: Number(dr.ote_buy_high),
+          fill: "rgba(37, 99, 235, 0.06)",
+          stroke: "#2563EB",
+          label: "OTE 62-79% BUY",
+        });
+      }
+      if (dr.ote_sell_low != null && dr.ote_sell_high != null) {
+        smcBoxes.push({
+          tStart: minBarT0,
+          tEnd: maxBarT0,
+          p1: Number(dr.ote_sell_low),
+          p2: Number(dr.ote_sell_high),
+          fill: "rgba(220, 38, 38, 0.06)",
+          stroke: "#DC2626",
+          label: "OTE 62-79% SELL",
+        });
+      }
+    }
+    if (smcBoxes.length && typeof candleSeries.attachPrimitive === "function") {
+      candleSeries.attachPrimitive(new TradeBoxesPrimitive(chart, candleSeries, smcBoxes));
+    }
+
+    // 1c) Órdenes Limit SMC pendientes / expiradas / canceladas
+    if (ov.smcOrders && (payload.smc_orders || []).length) {
+      (payload.smc_orders || []).slice(0, 8).forEach((ord) => {
+        const stO = String(ord.state || "PLACED");
+        const colO = stO === "PLACED" ? "#FF6600" : (stO === "FILLED" ? "#059669" : "#64748B");
+        addLine(ord.requested_price, ord.direction + " LIMIT #" + ord.order_ticket + " (" + stO + ")", colO, stO === "PLACED" ? 0 : 3);
+        if (stO === "PLACED") {
+          if (ord.sl_price) addLine(ord.sl_price, "SL Limit #" + ord.order_ticket, "#DC2626", 2);
+          if (ord.tp_price) addLine(ord.tp_price, "TP Limit #" + ord.order_ticket, "#059669", 2);
+        }
+      });
+    }
+
     // 2) Rangos de sesiones Asia / Londres / Nueva York
     if (ov.sessions) {
       (payload.sessions || []).slice(0, 6).forEach((s) => {
@@ -299,6 +381,46 @@
           shape: p.kind === "HIGH" ? "arrowDown" : "arrowUp",
           text: p.kind === "HIGH" ? "M15 H" : "M15 L",
         });
+      });
+    }
+
+    // 4b) Marcadores de Estructura SMC: BOS / CHoCH / MSS y Swings HH/HL/LH/LL
+    if (ov.smcStructure) {
+      (payload.smc_events || []).forEach((ev) => {
+        const bt = Number(ev.break_bar_open_utc || ev.confirmed_at_utc || 0);
+        if (bt < minBarT || bt > maxBarT) return;
+        const isBuy = ev.direction === "BUY";
+        const kStr = String(ev.kind || "BOS");
+        markers.push({
+          time: nearestBarTime(bars, bt),
+          position: isBuy ? "aboveBar" : "belowBar",
+          color: kStr === "MSS" ? "#FF6600" : (kStr === "CHOCH" ? "#7C3AED" : (isBuy ? "#059669" : "#DC2626")),
+          shape: isBuy ? "arrowUp" : "arrowDown",
+          text: kStr + (ev.is_displacement ? " (DISP)" : ""),
+        });
+      });
+      // Etiquetar swings H1 (HH/HL/LH/LL)
+      let prevHi = null, prevLo = null;
+      (payload.h1_pivots || []).slice().sort((a, b) => Number(a.bar_open_time) - Number(b.bar_open_time)).forEach((p) => {
+        const pr = Number(p.price);
+        let lbl = p.kind === "HIGH" ? "H1 SH" : "H1 SL";
+        if (p.kind === "HIGH") {
+          if (prevHi != null) lbl = pr > prevHi ? "HH" : "LH";
+          prevHi = pr;
+        } else {
+          if (prevLo != null) lbl = pr > prevLo ? "HL" : "LL";
+          prevLo = pr;
+        }
+        const ptT = Number(p.bar_open_time);
+        if (ptT >= minBarT && ptT <= maxBarT) {
+          markers.push({
+            time: nearestBarTime(bars, ptT),
+            position: p.kind === "HIGH" ? "aboveBar" : "belowBar",
+            color: "#0A0D14",
+            shape: "circle",
+            text: lbl,
+          });
+        }
       });
     }
 

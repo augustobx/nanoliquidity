@@ -33,6 +33,7 @@ def snap_volume_down(volume: float, volume_step: float) -> float:
 
 
 PRIMARY_OBSTACLE_CATEGORIES = {"DAILY", "SESSION", "M15_EQUAL_LEVELS", "ORB_EXTREME"}
+SMC_EXTERNAL_TARGET_CATEGORIES = {"DAILY", "SESSION", "M15_EQUAL_LEVELS", "ORB_EXTREME", "H1_STRUCTURE", "H4_STRUCTURE"}
 
 
 def _is_valid_active_target(l: LiquidityLevel, now_utc: int) -> bool:
@@ -69,6 +70,37 @@ def select_nearest_liquidity_target(
         for l in levels
         if l.direction_side == "LOW"
         and l.category in PRIMARY_OBSTACLE_CATEGORIES
+        and _is_valid_active_target(l, now_utc)
+        and l.price < entry_price
+    ]
+    return max(candidates, key=lambda l: l.price) if candidates else None
+
+
+def select_smc_structural_target(
+    direction: Side,
+    entry_price: float,
+    levels: list[LiquidityLevel],
+    now_utc: int,
+) -> LiquidityLevel | None:
+    """Selecciona el primer objetivo de liquidez EXTERNA relevante en dirección favorable para SMC (sin saltar liquidez cercana)."""
+    if direction == Side.BUY:
+        candidates = [
+            l
+            for l in levels
+            if l.direction_side == "HIGH"
+            and l.category in SMC_EXTERNAL_TARGET_CATEGORIES
+            and getattr(l, "liquidity_scope", "EXTERNAL") == "EXTERNAL"
+            and _is_valid_active_target(l, now_utc)
+            and l.price > entry_price
+        ]
+        return min(candidates, key=lambda l: l.price) if candidates else None
+
+    candidates = [
+        l
+        for l in levels
+        if l.direction_side == "LOW"
+        and l.category in SMC_EXTERNAL_TARGET_CATEGORIES
+        and getattr(l, "liquidity_scope", "EXTERNAL") == "EXTERNAL"
         and _is_valid_active_target(l, now_utc)
         and l.price < entry_price
     ]
@@ -489,6 +521,210 @@ def evaluate_trade_plan(
     )
 
 
+def evaluate_smc_trade_plan(
+    gw: MT5Gateway,
+    cfg: dict[str, Any],
+    spec: SymbolSpec,
+    quote: QuoteTick,
+    direction: Side,
+    entry_limit_price_raw: float,
+    sl_price_raw: float,
+    levels: list[LiquidityLevel],
+    free_margin_usd: float,
+    risk_budget_for_trade_usd: float,
+    now_utc: int,
+    sl_audit: dict[str, Any] | None = None,
+) -> TradePlan:
+    """Evalúa plan SMC con orden LIMIT en retroceso y TP ESTRUCTURAL (mínimo 2.0R neto, sin forzar 4R)."""
+    ex_cfg = cfg["execution"]
+    risk_cfg = cfg["risk"]
+    smc_cfg = cfg.get("strategy_smc") or {}
+    min_rr = float(smc_cfg.get("min_net_rr", 2.0))
+    tick = spec.trade_tick_size
+
+    is_buy = direction == Side.BUY
+    order_type = 2 if is_buy else 3  # ORDER_TYPE_BUY_LIMIT / SELL_LIMIT
+    calc_order_type = 0 if is_buy else 1
+    entry_price = snap_price(entry_limit_price_raw, tick, up=not is_buy)
+    sl_price = snap_price(sl_price_raw, tick, up=not is_buy)
+    spread = quote.ask - quote.bid
+    spread_ticks = round(spread / tick, 2) if tick > 0 else 0.0
+    audit_dict = dict(sl_audit or {})
+
+    def reject(
+        msg: str,
+        code: RejectionCode,
+        target: LiquidityLevel | None = None,
+        tp_p: float = 0.0,
+        avail_rr: float = 0.0,
+        tp_lim: float | None = None,
+    ) -> TradePlan:
+        return TradePlan(
+            approved=False,
+            reason=msg,
+            symbol=spec.symbol,
+            direction=direction,
+            entry_price=entry_price,
+            sl_price=sl_price,
+            tp_price=tp_p,
+            target_level=target,
+            volume=0.0,
+            risk_usd=0.0,
+            reserved_risk_usd=0.0,
+            gross_tp_usd=0.0,
+            net_tp_usd=0.0,
+            expected_rr=0.0,
+            commission_usd=0.0,
+            slippage_reserve_usd=0.0,
+            estimated_swap_usd=0.0,
+            spread_ticks=spread_ticks,
+            margin_required_usd=0.0,
+            swap_is_estimate=False,
+            rejection_code=code.value,
+            available_liquidity_rr=avail_rr,
+            tp_method="STRUCTURAL_SMC",
+            tp_limit_price=tp_lim,
+            swap_usd=0.0,
+            sl_before_margin=audit_dict.get("sl_before_margin"),
+            sl_audit=audit_dict,
+        )
+
+    if quote.bid <= 0 or quote.ask <= quote.bid or tick <= 0:
+        return reject("Cotización inválida o spread negativo", RejectionCode.FEED_STALE)
+
+    # Verificar que la orden limit es realmente pasiva (no perseguir ni emitir tras pasar el retroceso)
+    if (is_buy and entry_price >= quote.ask - 1e-12) or ((not is_buy) and entry_price <= quote.bid + 1e-12):
+        return reject(
+            f"Precio limit ({entry_price}) ya cruzado respecto a cotización actual ({quote.bid}/{quote.ask})",
+            RejectionCode.EXECUTION_ERROR,
+        )
+
+    sl_dist = abs(entry_price - sl_price)
+    if sl_dist <= 0 or (is_buy and sl_price >= entry_price) or ((not is_buy) and sl_price <= entry_price):
+        return reject("SL estructural inválido respecto a entrada limit", RejectionCode.EXECUTION_ERROR)
+
+    max_spread_ticks = int(ex_cfg["max_spread_ticks"][spec.symbol])
+    if spread_ticks > max_spread_ticks:
+        return reject(f"Spread excesivo ({spread_ticks} > {max_spread_ticks} ticks)", RejectionCode.SPREAD_TOO_HIGH)
+    max_spread_frac = float(ex_cfg["max_spread_fraction_of_sl"])
+    if spread / sl_dist > max_spread_frac:
+        return reject(f"Spread supera el {max_spread_frac * 100:.0f}% del SL limit", RejectionCode.SPREAD_TOO_HIGH)
+
+    min_stop_dist = max(spec.trade_stops_level, spec.trade_freeze_level) * spec.point
+    if sl_dist <= min_stop_dist + 1e-12:
+        return reject(f"Distancia al SL ({sl_dist:.5f}) inferior al mínimo del broker ({min_stop_dist:.5f})", RejectionCode.EXECUTION_ERROR)
+
+    # Seleccionar el PRIMER objetivo de liquidez externa disponible (Draw on Liquidity)
+    target = select_smc_structural_target(direction, entry_price, levels, now_utc)
+    if target is None:
+        return reject("Sin liquidez externa objetivo disponible para SMC", RejectionCode.NO_VALID_TARGET)
+
+    interm_refs = collect_intermediate_m15_references(direction, entry_price, target.price, levels, now_utc)
+    tp_margin = int(ex_cfg["tp_margin_ticks"]) * tick
+    tp_raw = (target.price - tp_margin) if is_buy else (target.price + tp_margin)
+    tp_price = round(snap_price(tp_raw, tick, up=not is_buy), spec.digits)
+    if (is_buy and tp_price <= entry_price + min_stop_dist) or ((not is_buy) and tp_price >= entry_price - min_stop_dist):
+        return reject("Objetivo estructural demasiado cercano a la entrada limit", RejectionCode.INSUFFICIENT_TARGET_SPACE, target, tp_price)
+
+    unit_loss = gw.calc_profit(calc_order_type, spec.broker_symbol, 1.0, entry_price, sl_price)
+    unit_gain = gw.calc_profit(calc_order_type, spec.broker_symbol, 1.0, entry_price, tp_price)
+    if unit_loss is None or unit_gain is None or unit_loss >= 0 or unit_gain <= 0:
+        return reject("Fallo al calcular P/L unitario SMC", RejectionCode.EXECUTION_ERROR, target, tp_price)
+
+    comm_per_lot = float(ex_cfg["commission_round_trip_per_lot"][spec.symbol])
+    swap_days = int(ex_cfg.get("predictable_swap_days", 0))
+    raw_swap_rate = spec.swap_long if is_buy else spec.swap_short
+    swap_per_lot = 0.0
+    swap_is_estimate = swap_days > 0
+    if swap_days > 0 and raw_swap_rate < 0:
+        if spec.swap_mode == 1 and spec.trade_tick_size > 0:
+            swap_per_lot = abs(raw_swap_rate) * (spec.point / spec.trade_tick_size) * spec.trade_tick_value * swap_days
+        else:
+            swap_per_lot = abs(raw_swap_rate) * swap_days
+
+    unit_risk_cost = -unit_loss + comm_per_lot + swap_per_lot
+    max_allowed_risk = min(float(risk_cfg["max_risk_per_trade_usd"]), risk_budget_for_trade_usd)
+    raw_volume = min(spec.volume_max, max_allowed_risk / max(unit_risk_cost, 1e-9))
+    volume = snap_volume_down(raw_volume, spec.volume_step)
+    if volume < spec.volume_min:
+        return reject(
+            f"Volumen mínimo ({spec.volume_min}) supera riesgo autorizado (USD {max_allowed_risk:.2f})",
+            RejectionCode.MINIMUM_VOLUME_EXCEEDS_RISK,
+            target,
+            tp_price,
+        )
+
+    actual_loss = gw.calc_profit(calc_order_type, spec.broker_symbol, volume, entry_price, sl_price)
+    actual_gain = gw.calc_profit(calc_order_type, spec.broker_symbol, volume, entry_price, tp_price)
+    if actual_loss is None or actual_gain is None or actual_loss >= 0 or actual_gain <= 0:
+        return reject("Fallo en cálculo final de beneficio/riesgo SMC", RejectionCode.EXECUTION_ERROR, target, tp_price)
+
+    commission_usd = round(comm_per_lot * volume, 4)
+    swap_est_usd = round(swap_per_lot * volume, 4)
+    reserved_risk_usd = round(-actual_loss + commission_usd + swap_est_usd, 4)
+    net_tp_usd = round(actual_gain - commission_usd - swap_est_usd, 4)
+    if reserved_risk_usd > max_allowed_risk + 1e-6:
+        return reject(
+            f"Riesgo reservado USD {reserved_risk_usd:.2f} supera límite USD {max_allowed_risk:.2f}",
+            RejectionCode.RISK_BUDGET_EXHAUSTED,
+            target,
+            tp_price,
+        )
+    expected_rr = round(net_tp_usd / max(reserved_risk_usd, 1e-9), 4)
+    if expected_rr + 1e-6 < min_rr:
+        return reject(
+            f"RR neto estructural ({expected_rr:.2f}R) hasta {target.level_type} ({target.price}) inferior al mínimo {min_rr:.2f}R",
+            RejectionCode.RR_BELOW_2,
+            target,
+            tp_price,
+            avail_rr=expected_rr,
+            tp_lim=tp_price,
+        )
+
+    margin_req = gw.calc_margin(order_type, spec.broker_symbol, volume, entry_price)
+    if margin_req is None or margin_req > free_margin_usd * 0.85:
+        return reject(
+            f"Margen insuficiente para orden limit SMC ({margin_req})",
+            RejectionCode.RISK_BUDGET_EXHAUSTED,
+            target,
+            tp_price,
+        )
+
+    return TradePlan(
+        approved=True,
+        reason=(
+            f"SMC TP estructural en {target.level_type} ({tp_price}): "
+            f"vol={volume}, riesgo=USD {reserved_risk_usd:.2f}, TP neto=USD {net_tp_usd:.2f}, RR neto={expected_rr:.2f}R"
+        ),
+        symbol=spec.symbol,
+        direction=direction,
+        entry_price=entry_price,
+        sl_price=sl_price,
+        tp_price=tp_price,
+        target_level=target,
+        volume=volume,
+        risk_usd=reserved_risk_usd,
+        reserved_risk_usd=reserved_risk_usd,
+        gross_tp_usd=round(actual_gain, 4),
+        net_tp_usd=net_tp_usd,
+        expected_rr=expected_rr,
+        commission_usd=commission_usd,
+        slippage_reserve_usd=0.0,
+        estimated_swap_usd=swap_est_usd,
+        spread_ticks=spread_ticks,
+        margin_required_usd=round(margin_req, 2),
+        swap_is_estimate=swap_is_estimate,
+        rejection_code="",
+        available_liquidity_rr=expected_rr,
+        tp_method="STRUCTURAL_SMC",
+        tp_limit_price=tp_price,
+        swap_usd=swap_est_usd,
+        sl_before_margin=audit_dict.get("sl_before_margin"),
+        sl_audit=audit_dict,
+        intermediate_structural_refs=interm_refs,
+    )
+
+
 @dataclass
 class BudgetSnapshot:
     arg_date: str
@@ -502,6 +738,9 @@ class BudgetSnapshot:
     open_positions_total: int
     open_positions_by_modality: dict[str, int]
     correlated_gold_exposure_usd: float
+    pending_orders_total: int = 0
+    pending_orders_by_modality: dict[str, int] = field(default_factory=dict)
+    total_active_exposures: int = 0
 
 
 class RiskBudgetManager:
@@ -537,12 +776,17 @@ class RiskBudgetManager:
                 gold_exp += float(r["risk_usd"])
 
         pending_res = self.db.query_all(
-            "SELECT amount_usd FROM risk_reservations WHERE status='PENDING'"
+            "SELECT modality, amount_usd FROM risk_reservations WHERE status='PENDING'"
         )
         pending_usd = sum(float(r["amount_usd"]) for r in pending_res)
+        pend_by_mod = {m.value: 0 for m in ModalityId}
+        for pr in pending_res:
+            pm = str(pr["modality"])
+            pend_by_mod[pm] = pend_by_mod.get(pm, 0) + 1
 
         used = round(realized_losses + open_reserved + pending_usd, 4)
         remaining = round(max(0.0, daily_budget - used), 4)
+        total_active = len(open_pos) + len(pending_res)
 
         return BudgetSnapshot(
             arg_date=arg_date,
@@ -556,16 +800,21 @@ class RiskBudgetManager:
             open_positions_total=len(open_pos),
             open_positions_by_modality=by_mod,
             correlated_gold_exposure_usd=round(gold_exp, 4),
+            pending_orders_total=len(pending_res),
+            pending_orders_by_modality=pend_by_mod,
+            total_active_exposures=total_active,
         )
 
     def max_available_for_new_trade(self, snap: BudgetSnapshot, modality: str, equity_usd: float) -> tuple[bool, float, str]:
         risk_cfg = self.cfg["risk"]
         if equity_usd < float(risk_cfg["min_equity_usd"]):
             return False, 0.0, f"Equidad (USD {equity_usd:.2f}) inferior al mínimo configurado (USD {risk_cfg['min_equity_usd']:.2f})"
-        if snap.open_positions_total >= int(risk_cfg["max_positions_total"]):
-            return False, 0.0, "Límite global de 3 posiciones simultáneas alcanzado"
-        if snap.open_positions_by_modality.get(modality, 0) >= int(risk_cfg["max_positions_per_modality"]):
-            return False, 0.0, f"La modalidad {modality} ya tiene 1 posición abierta"
+        active_tot = snap.open_positions_total + int(getattr(snap, "pending_orders_total", 0))
+        if active_tot >= int(risk_cfg["max_positions_total"]):
+            return False, 0.0, "Límite global de 3 exposiciones simultáneas (abiertas + pendientes) alcanzado"
+        mod_tot = snap.open_positions_by_modality.get(modality, 0) + int(getattr(snap, "pending_orders_by_modality", {}).get(modality, 0))
+        if mod_tot >= int(risk_cfg["max_positions_per_modality"]):
+            return False, 0.0, f"La modalidad {modality} ya tiene 1 exposición activa (abierta o limit pendiente)"
         max_exp = float(risk_cfg["max_simultaneous_exposure_usd"])
         exp_rem = max_exp - (snap.open_reserved_risk_usd + snap.pending_reserved_risk_usd)
         avail = min(float(risk_cfg["max_risk_per_trade_usd"]), snap.budget_remaining_usd, max(0.0, exp_rem))
@@ -601,16 +850,15 @@ class RiskBudgetManager:
             open_rows = conn.execute(
                 "SELECT modality, risk_usd FROM positions WHERE status='OPEN'"
             ).fetchall()
-            if len(open_rows) >= int(risk_cfg["max_positions_total"]):
-                return False, None, "Límite global de posiciones simultáneas alcanzado"
-            if any(r["modality"] == modality for r in open_rows):
-                return False, None, f"{modality} ya posee una posición abierta"
-
             pend_rows = conn.execute(
                 "SELECT modality, amount_usd FROM risk_reservations WHERE status='PENDING'"
             ).fetchall()
+            if (len(open_rows) + len(pend_rows)) >= int(risk_cfg["max_positions_total"]):
+                return False, None, "Límite global de 3 exposiciones simultáneas (abiertas + órdenes pendientes) alcanzado"
+            if any(r["modality"] == modality for r in open_rows):
+                return False, None, f"{modality} ya posee una posición abierta"
             if any(r["modality"] == modality for r in pend_rows):
-                return False, None, f"{modality} ya tiene una orden en tránsito"
+                return False, None, f"{modality} ya tiene una orden pendiente/en tránsito"
 
             open_risk = sum(float(r["risk_usd"]) for r in open_rows)
             pend_risk = sum(float(r["amount_usd"]) for r in pend_rows)

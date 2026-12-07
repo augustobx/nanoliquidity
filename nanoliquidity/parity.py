@@ -19,6 +19,8 @@ from .virtual_broker import VirtualBrokerConfig, VirtualBrokerGateway
 
 # Orden causal determinista cuando varios eventos comparten exactamente el mismo milisegundo
 EVENT_CAUSAL_PRIORITY: dict[str, int] = {
+    "ORDER_CANCEL": 8,
+    "PRICE_WATCH": 9,
     "ORDER_FILL": 10,
     "PENDING_ARRIVAL": 10,
     "POSITION_CLOSE": 15,
@@ -26,6 +28,7 @@ EVENT_CAUSAL_PRIORITY: dict[str, int] = {
     "DAY_ROLLOVER": 25,
     "NY_ROLLOVER": 25,
     "WEEKLY_CLOSE": 30,
+    "BAR_CLOSE_H4": 38,
     "BAR_CLOSE_H1": 40,
     "BAR_CLOSE_M15": 42,
     "BAR_CLOSE_M5": 44,
@@ -112,15 +115,22 @@ class ChronologicalEventPlanner:
     def has_next(self) -> bool:
         return bool(self._heap)
 
+    def peek_next_timestamp(self) -> float | None:
+        return self._heap[0][0] if self._heap else None
+
     def pop_next_timestamp(self) -> tuple[float, list[str]]:
         """Retorna el siguiente timestamp único y todos los eventos coincidentes ordenados por prioridad causal."""
         if not self._heap:
             raise IndexError("Planificador vacío")
         first_t, _, _, first_kind = heapq.heappop(self._heap)
         first_ms = int(round(first_t * 1000))
+        if first_kind == "PRICE_WATCH":
+            self._seen.discard((first_ms, "PRICE_WATCH"))
         kinds = [first_kind]
         while self._heap and int(round(self._heap[0][0] * 1000)) == first_ms:
             _, _, _, k = heapq.heappop(self._heap)
+            if k == "PRICE_WATCH":
+                self._seen.discard((first_ms, "PRICE_WATCH"))
             if k not in kinds:
                 kinds.append(k)
         kinds.sort(key=lambda x: EVENT_CAUSAL_PRIORITY.get(x, 99))
@@ -158,7 +168,7 @@ class RuntimeEventAdapter:
             self._last_op_day = op_day
             changed_syms.update(("XAUUSD", "NAS100"))
 
-        tf_map = {"H1": "BAR_CLOSE_H1", "M15": "BAR_CLOSE_M15", "M5": "BAR_CLOSE_M5", "M1": "BAR_CLOSE_M1"}
+        tf_map = {"H4": "BAR_CLOSE_H4", "H1": "BAR_CLOSE_H1", "M15": "BAR_CLOSE_M15", "M5": "BAR_CLOSE_M5", "M1": "BAR_CLOSE_M1"}
         bar_closed = False
         for sym, tf_bars in bars_by_sym.items():
             for tf, ev_name in tf_map.items():
@@ -193,6 +203,8 @@ STRATEGIC_MODULES = [
     "nanoliquidity/liquidity.py",
     "nanoliquidity/strategy_liquidity.py",
     "nanoliquidity/strategy_orb.py",
+    "nanoliquidity/smc_core.py",
+    "nanoliquidity/strategy_smc.py",
     "nanoliquidity/risk.py",
     "nanoliquidity/execution.py",
     "nanoliquidity/engine.py",

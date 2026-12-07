@@ -14,13 +14,34 @@ class OperationalMode(str, Enum):
     BACKTEST = "BACKTEST"
 
 
-ENGINE_VERSION = "1.2.0"
+ENGINE_VERSION = "1.3.1"
 
 
 class ModalityId(str, Enum):
     GOLD_LIQUIDITY_TREND = "GOLD_LIQUIDITY_TREND"
     GOLD_LIQUIDITY_FREE = "GOLD_LIQUIDITY_FREE"
     NASDAQ_OPENING_RANGE = "NASDAQ_OPENING_RANGE"
+    XAUUSD_SMC_REVERSAL = "XAUUSD_SMC_REVERSAL"
+    XAUUSD_SMC_CONTINUATION = "XAUUSD_SMC_CONTINUATION"
+    NAS100_SMC_REVERSAL = "NAS100_SMC_REVERSAL"
+    NAS100_SMC_CONTINUATION = "NAS100_SMC_CONTINUATION"
+
+
+SMC_MODALITIES: tuple[str, ...] = (
+    ModalityId.XAUUSD_SMC_REVERSAL.value,
+    ModalityId.XAUUSD_SMC_CONTINUATION.value,
+    ModalityId.NAS100_SMC_REVERSAL.value,
+    ModalityId.NAS100_SMC_CONTINUATION.value,
+)
+
+
+class ZoneStatus(str, Enum):
+    FORMING = "FORMING"
+    AVAILABLE = "AVAILABLE"
+    PARTIALLY_MITIGATED = "PARTIALLY_MITIGATED"
+    MITIGATED = "MITIGATED"
+    INVALIDATED = "INVALIDATED"
+    EXPIRED = "EXPIRED"
 
 
 class Side(str, Enum):
@@ -76,6 +97,14 @@ class RejectionCode(str, Enum):
     DATA_INCOMPLETE = "DATA_INCOMPLETE"
     EXECUTION_ERROR = "EXECUTION_ERROR"
     CORRECTIVE_RR_BREACH = "CORRECTIVE_RR_BREACH"
+    RR_BELOW_2 = "RR_BELOW_2"
+    NO_VALID_SMC_ZONE = "NO_VALID_SMC_ZONE"
+    NO_DISPLACEMENT = "NO_DISPLACEMENT"
+    ZONE_ALREADY_MITIGATED = "ZONE_ALREADY_MITIGATED"
+    PENDING_ORDER_EXPIRED = "PENDING_ORDER_EXPIRED"
+    PENDING_ORDER_CANCELLED = "PENDING_ORDER_CANCELLED"
+    OUTSIDE_TRADING_WINDOW = "OUTSIDE_TRADING_WINDOW"
+    TARGET_LIQUIDITY_CONSUMED = "TARGET_LIQUIDITY_CONSUMED"
 
 
 class SetupState(str, Enum):
@@ -92,11 +121,15 @@ class SetupState(str, Enum):
     CONFIRMATION_DETECTED = "CONFIRMATION_DETECTED"
     WAITING_MSS = "WAITING_MSS"
     MSS_CONFIRMED = "MSS_CONFIRMED"
+    WAITING_DISPLACEMENT = "WAITING_DISPLACEMENT"
+    WAITING_FVG = "WAITING_FVG"
+    FVG_OB_READY = "FVG_OB_READY"
     WAITING_RETEST = "WAITING_RETEST"
     RETEST_DETECTED = "RETEST_DETECTED"
     WAITING_TRIGGER = "WAITING_TRIGGER"
     VALIDATING_TRADE = "VALIDATING_TRADE"
     READY_TO_EXECUTE = "READY_TO_EXECUTE"
+    PENDING_LIMIT_EMITTED = "PENDING_LIMIT_EMITTED"
     ORDER_SUBMITTED = "ORDER_SUBMITTED"
     POSITION_OPEN = "POSITION_OPEN"
     POSITION_CLOSED = "POSITION_CLOSED"
@@ -198,7 +231,8 @@ class LiquidityLevel:
     invalidation_reason: str = ""
     merged_labels: list[str] = field(default_factory=list)
     associated_setups: list[str] = field(default_factory=list)
-    category: str = "SESSION"  # DAILY | SESSION | M15_STRUCTURE | M15_EQUAL_LEVELS
+    category: str = "SESSION"  # DAILY | SESSION | M15_STRUCTURE | M15_EQUAL_LEVELS | H1_STRUCTURE | H4_STRUCTURE
+    liquidity_scope: str = "EXTERNAL"  # EXTERNAL | INTERNAL
     zone_low: float | None = None
     zone_high: float | None = None
     confirmed_at_utc: int | None = None
@@ -226,6 +260,7 @@ class LiquidityLevel:
             "origin_session": self.origin_session,
             "operational_date": self.operational_date,
             "category": self.category,
+            "liquidity_scope": self.liquidity_scope,
             "zone_low": zlo,
             "zone_high": zhi,
             "constituent_pivots": list(self.constituent_pivots),

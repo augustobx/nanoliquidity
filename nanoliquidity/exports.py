@@ -48,6 +48,8 @@ class ExportService:
             "commission_total", "swap_total", "fee_total", "gross_pnl", "net_pnl",
             "close_reason", "duration_seconds", "mfe_usd", "mae_usd", "mfe_r", "mae_r",
             "excursion_samples", "excursion_quality", "session_name", "entry_reason", "setup_id",
+            "setup_type", "tp_method", "order_ticket", "limit_emitted_utc", "target_liquidity_id",
+            "h4_bias", "h1_bias", "m15_bias",
         ]
         return dicts_to_csv_bytes(rep["positions"], cols)
 
@@ -152,4 +154,11 @@ class ExportService:
             zf.writestr("sesiones.json", json.dumps(sessions, indent=2, ensure_ascii=False, default=str))
             zf.writestr("opening_ranges.json", json.dumps(ors, indent=2, ensure_ascii=False, default=str))
             zf.writestr("calendario_economico.json", json.dumps(news, indent=2, ensure_ascii=False, default=str))
+            try:
+                orders_rows = self.db.query_all("SELECT * FROM orders ORDER BY rowid DESC LIMIT 300")
+                smc_z = self.db.query_all("SELECT * FROM smc_zones ORDER BY available_from_utc DESC LIMIT 300")
+                zf.writestr("ordenes_limit.json", json.dumps(orders_rows, indent=2, ensure_ascii=False, default=str))
+                zf.writestr("zonas_smc.json", json.dumps(smc_z, indent=2, ensure_ascii=False, default=str))
+            except Exception:
+                pass
         return buf.getvalue()

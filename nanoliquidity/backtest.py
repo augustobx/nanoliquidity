@@ -24,8 +24,9 @@ from .config import load_config, validate_config
 from .db import Database
 from .engine import NanoLiquidityEngine
 from .history_downloader import CoverageReport, HistoryWarehouse
-from .models import ENGINE_VERSION, Bar, ModalityId, OperationalMode, SymbolSpec
+from .models import ENGINE_VERSION, Bar, ModalityId, OperationalMode, SMC_MODALITIES, SymbolSpec
 from .parity import ChronologicalEventPlanner, compute_code_manifest
+from .smc_core import analyze_smc_structure, build_causal_h4_bars, compute_dealing_range
 from .time_utils import (
     TIMEFRAME_SECONDS,
     TZ_ARG,
@@ -43,7 +44,17 @@ ALL_MODALITIES = [
     ModalityId.GOLD_LIQUIDITY_TREND.value,
     ModalityId.GOLD_LIQUIDITY_FREE.value,
     ModalityId.NASDAQ_OPENING_RANGE.value,
+    ModalityId.XAUUSD_SMC_REVERSAL.value,
+    ModalityId.XAUUSD_SMC_CONTINUATION.value,
+    ModalityId.NAS100_SMC_REVERSAL.value,
+    ModalityId.NAS100_SMC_CONTINUATION.value,
 ]
+
+V12_MODALITIES_SET = {
+    ModalityId.GOLD_LIQUIDITY_TREND.value,
+    ModalityId.GOLD_LIQUIDITY_FREE.value,
+    ModalityId.NASDAQ_OPENING_RANGE.value,
+}
 
 
 @dataclass
@@ -81,14 +92,25 @@ class BacktestRunConfig:
             raise ValueError("El riesgo por operación debe ser mayor a 0")
         if float(self.daily_budget_usd) < float(self.risk_per_trade_usd):
             raise ValueError("El presupuesto diario debe ser >= riesgo por operación")
-        if float(self.min_rr) < 4.0:
-            raise ValueError("El ratio riesgo-beneficio neto mínimo estratégico es 1:4 (>= 4.0)")
+        has_v12 = any(m in V12_MODALITIES_SET for m in self.modalities)
+        req_rr = 4.0 if has_v12 else 2.0
+        if float(self.min_rr) < req_rr:
+            raise ValueError(f"El ratio riesgo-beneficio neto mínimo requerido es 1:{int(req_rr)} (>= {req_rr})")
 
     def active_symbols(self) -> list[str]:
         syms: list[str] = []
-        if any(m in self.modalities for m in (ModalityId.GOLD_LIQUIDITY_TREND.value, ModalityId.GOLD_LIQUIDITY_FREE.value)):
+        if any(m in self.modalities for m in (
+            ModalityId.GOLD_LIQUIDITY_TREND.value,
+            ModalityId.GOLD_LIQUIDITY_FREE.value,
+            ModalityId.XAUUSD_SMC_REVERSAL.value,
+            ModalityId.XAUUSD_SMC_CONTINUATION.value,
+        )):
             syms.append("XAUUSD")
-        if ModalityId.NASDAQ_OPENING_RANGE.value in self.modalities:
+        if any(m in self.modalities for m in (
+            ModalityId.NASDAQ_OPENING_RANGE.value,
+            ModalityId.NAS100_SMC_REVERSAL.value,
+            ModalityId.NAS100_SMC_CONTINUATION.value,
+        )):
             syms.append("NAS100")
         return syms or ["XAUUSD", "NAS100"]
 
@@ -653,11 +675,37 @@ def compute_backtest_report(
     planned_rr_vals = [float(t.get("expected_rr") or t.get("fill_rr") or 0.0) for t in enriched_trades if (t.get("expected_rr") or t.get("fill_rr"))]
 
     eps = round(processed_events / elapsed_seconds, 1) if elapsed_seconds > 0 else 0.0
+    only_smc = bool(cfg.modalities) and all(m in SMC_MODALITIES for m in cfg.modalities)
+    has_smc = any(m in SMC_MODALITIES for m in cfg.modalities)
+    tp_method_lbl = "STRUCTURAL_SMC" if only_smc else ("MIXED_V12_4R_SMC" if has_smc else "FIXED_4R")
+    try:
+        orders_rows = db.query_all("SELECT * FROM orders ORDER BY rowid ASC")
+        smc_zones_cnt = int((db.query_one("SELECT COUNT(*) AS n FROM smc_zones") or {}).get("n") or 0)
+    except Exception:
+        orders_rows = []
+        smc_zones_cnt = 0
+    limit_orders = [o for o in orders_rows if str(o.get("order_kind") or "") == "LIMIT"]
+    orders_summary = {
+        "limit_total": len(limit_orders),
+        "limit_placed": sum(1 for o in limit_orders if o.get("state") == "PLACED"),
+        "limit_filled": sum(1 for o in limit_orders if o.get("state") == "FILLED"),
+        "limit_expired": sum(1 for o in limit_orders if o.get("state") == "EXPIRED"),
+        "limit_cancelled": sum(1 for o in limit_orders if o.get("state") == "CANCELLED"),
+        "smc_zones_count": smc_zones_cnt,
+    }
+    sim_mode_label = (
+        "TICKS_BID_ASK_REALES"
+        if cfg.use_ticks_if_available and len(vbroker._ticks) > 0
+        else "OHLC_CONSERVADOR_M1"
+    )
 
     summary = {
         "run_id": run_id,
         "engine_version": ENGINE_VERSION,
-        "tp_method": "FIXED_4R",
+        "tp_method": tp_method_lbl,
+        "simulation_fidelity": sim_mode_label,
+        "orders_summary": orders_summary,
+        "data_exposure_note": "Los períodos históricos consultados previamente (2024-2026) deben considerarse EXPUESTOS, no fuera de muestra virgen.",
         "initial_capital_usd": round(init_cap, 2),
         "final_capital_usd": final_cap,
         "net_usd": net_usd,
@@ -830,6 +878,7 @@ class BacktestRunner:
                 f_start = bar_fetch_start if tf in ("H1", "M15") else warmup_start - 3 * 86400
                 df = self.warehouse.load_bars_df(sym, tf, f_start, cfg.end_utc)
                 bars_by_sym_tf[(sym, tf)] = _df_to_bars(df, sym, tf)
+            bars_by_sym_tf[(sym, "H4")] = build_causal_h4_bars(bars_by_sym_tf.get((sym, "H1"), []), cfg.end_utc)
 
         # Cargar ticks reales Bid/Ask si existen para certificación de alta fidelidad
         ticks_by_sym: dict[str, dict[str, np.ndarray]] = {}
@@ -871,9 +920,11 @@ class BacktestRunner:
         c["risk"]["max_risk_per_trade_usd"] = float(cfg.risk_per_trade_usd)
         c["risk"]["daily_loss_budget_usd"] = float(cfg.daily_budget_usd)
         c["risk"]["daily_target_usd"] = float(cfg.daily_target_usd)
-        c["risk"]["min_net_rr"] = float(cfg.min_rr)
+        c["risk"]["min_net_rr"] = max(4.0, float(cfg.min_rr))
         c["risk"]["max_simultaneous_exposure_usd"] = float(cfg.risk_per_trade_usd) * 3.0
-        for mod_id in ALL_MODALITIES:
+        if "strategy_smc" in c and isinstance(c["strategy_smc"], dict):
+            c["strategy_smc"]["min_net_rr"] = max(2.0, float(cfg.min_rr))
+        for mod_id in list(c.get("modalities", {}).keys()):
             c["modalities"][mod_id]["enabled"] = mod_id in cfg.modalities
         if not cfg.apply_news_filter:
             c["news"]["block_when_calendar_unavailable"] = False
@@ -893,6 +944,18 @@ class BacktestRunner:
         cfg: dict[str, Any],
     ) -> None:
         if not apply_news_filter:
+            end_iso = datetime.fromtimestamp(end_utc + 60, tz=UTC).isoformat()
+            with db.transaction(immediate=True) as conn:
+                conn.execute("DELETE FROM news_events")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO news_health(
+                        id, source, status, last_attempt_utc, last_success_utc,
+                        coverage_start_utc, coverage_end_utc, event_count, detail
+                    ) VALUES(1, 'FILTER_DISABLED', 'OK', ?, ?, ?, ?, 0, 'Filtro de noticias deshabilitado en corrida de backtest')
+                    """,
+                    (end_iso, end_iso, int(warmup_start) - 86400, int(end_utc) + 86400),
+                )
             return
         before_s = int(cfg["news"]["block_before_minutes"]) * 60
         after_s = int(cfg["news"]["block_after_minutes"]) * 60
@@ -1072,6 +1135,13 @@ class BacktestRunner:
             engine.orb_engine.consumed_breakout_bars = engine_ckpt["orb_consumed_breakout_bars"]
             engine.orb_engine.rearm_ready = engine_ckpt.get("orb_rearm_ready", {})
             engine.orb_engine.last_m5_time = engine_ckpt["orb_last_m5_time"]
+            if "smc_active_setups" in engine_ckpt:
+                engine.smc_engine.active_setups = engine_ckpt["smc_active_setups"]
+                engine.smc_engine.consumed_level_ids = engine_ckpt["smc_consumed_level_ids"]
+                engine.smc_engine.consumed_break_ids = engine_ckpt["smc_consumed_break_ids"]
+                engine.smc_engine.emitted_shared_keys = engine_ckpt["smc_emitted_shared_keys"]
+                engine.smc_engine.zones_by_sym = engine_ckpt["smc_zones_by_sym"]
+                engine.smc_engine.last_m5_time = engine_ckpt["smc_last_m5_time"]
             engine._last_persisted_bar = engine_ckpt["last_persisted_bar"]
             engine._last_or_status_persisted = engine_ckpt["last_or_status_persisted"]
             engine._cycle_count = engine_ckpt["cycle_count"]
@@ -1102,7 +1172,7 @@ class BacktestRunner:
         try:
             idx = start_idx
             while planner.has_next():
-                t, _ev_kinds = planner.pop_next_timestamp()
+                t, ev_kinds = planner.pop_next_timestamp()
                 if resume_after_utc is not None and t <= resume_after_utc + 1e-9:
                     continue
                 t_sec = int(t)
@@ -1110,13 +1180,26 @@ class BacktestRunner:
                 if t >= cfg.start_utc and engine.cfg["operational_mode"] != OperationalMode.BACKTEST.value:
                     engine.cfg["operational_mode"] = OperationalMode.BACKTEST.value
 
+                # En límites de noticias/ventana/cierre semanal, evaluar cancelación justo antes de procesar ticks en >= t
+                boundary_cancel = any(k in ("NEWS_BLOCK_START", "WEEKLY_CLOSE", "ORB_CUTOFF", "SMC_WINDOW_END") for k in ev_kinds)
+                if boundary_cancel and engine.get_active_limit_watches() and float(t) - 0.001 > vbroker._last_advance_utc:
+                    vbroker.advance_to(float(t) - 0.001)
+                    engine.run_once(t_sec)
+
                 vbroker.advance_to(float(t))
                 engine.run_once(t_sec)
 
-                # Si se encoló orden diferida por latencia, programar su instante exacto de llegada en el planificador común
+                # Si se encoló orden/cancelación diferida por latencia o existe vigilancia de orden LIMIT, despertar en instante exacto
                 next_pend = vbroker.next_pending_arrival_utc()
                 if next_pend is not None and next_pend > float(t) + 1e-6:
                     planner.push(next_pend, "PENDING_ARRIVAL")
+                watches = engine.get_active_limit_watches()
+                if watches:
+                    nxt_t = planner.peek_next_timestamp()
+                    horizon = float(nxt_t) if nxt_t is not None else float(cfg.end_utc)
+                    watch_u = vbroker.next_price_watch_utc(watches, horizon)
+                    if watch_u is not None and watch_u >= float(t) - 1e-9:
+                        planner.push(watch_u, "PRICE_WATCH")
 
                 # Registrar punto de equity ante cierres o muestreo horario en fase activa
                 closed_deals_now = len([d for d in vbroker.deals if d.entry == 1])
@@ -1266,6 +1349,12 @@ class BacktestRunner:
                 "orb_consumed_breakout_bars": engine.orb_engine.consumed_breakout_bars,
                 "orb_rearm_ready": engine.orb_engine.rearm_ready,
                 "orb_last_m5_time": engine.orb_engine.last_m5_time,
+                "smc_active_setups": engine.smc_engine.active_setups,
+                "smc_consumed_level_ids": engine.smc_engine.consumed_level_ids,
+                "smc_consumed_break_ids": engine.smc_engine.consumed_break_ids,
+                "smc_emitted_shared_keys": engine.smc_engine.emitted_shared_keys,
+                "smc_zones_by_sym": engine.smc_engine.zones_by_sym,
+                "smc_last_m5_time": engine.smc_engine.last_m5_time,
                 "last_persisted_bar": engine._last_persisted_bar,
                 "last_or_status_persisted": engine._last_or_status_persisted,
                 "cycle_count": engine._cycle_count,
@@ -1344,7 +1433,7 @@ def get_backtest_trade_chart(
     timeframe: str = "M5",
 ) -> dict[str, Any]:
     """Reconstruye el gráfico histórico de una operación de backtest sin exposición futura."""
-    if timeframe not in ("M1", "M5", "M15", "H1"):
+    if timeframe not in ("M1", "M5", "M15", "H1", "H4"):
         raise ValueError("Temporalidad no válida")
     row = store.get_run(run_id)
     if row is None:
@@ -1365,15 +1454,19 @@ def get_backtest_trade_chart(
     sym = str(trade["symbol"])
     open_utc = int(trade["open_time_utc"])
     close_utc = int(trade.get("close_time_utc") or open_utc)
-    if timeframe in ("H1", "M15"):
-        pre_s, post_s = 24 * 3600, 3 * 3600
+    if timeframe in ("H4", "H1", "M15"):
+        pre_s, post_s = (72 * 3600, 12 * 3600) if timeframe == "H4" else (24 * 3600, 3 * 3600)
     elif timeframe == "M5":
         pre_s, post_s = 12 * 3600, 2 * 3600
     else:
         pre_s, post_s = 2 * 3600, 3600
 
-    bars_df = warehouse.load_bars_df(sym, timeframe, open_utc - pre_s, close_utc + post_s)
-    bars_list = _df_to_bars(bars_df, sym, timeframe)
+    if timeframe == "H4":
+        h1_df = warehouse.load_bars_df(sym, "H1", open_utc - pre_s, close_utc + post_s)
+        bars_list = build_causal_h4_bars(_df_to_bars(h1_df, sym, "H1"), close_utc + post_s)
+    else:
+        bars_df = warehouse.load_bars_df(sym, timeframe, open_utc - pre_s, close_utc + post_s)
+        bars_list = _df_to_bars(bars_df, sym, timeframe)
     seen_t: set[int] = set()
     bars_payload: list[dict[str, Any]] = []
     for b in sorted(bars_list, key=lambda x: x.open_time):
@@ -1451,6 +1544,31 @@ def get_backtest_trade_chart(
         "SELECT * FROM pivots WHERE symbol=? AND timeframe='M15' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
         (sym, open_utc),
     )
+    h1_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='H1' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 20",
+        (sym, open_utc),
+    )
+    try:
+        smc_zones = run_db.query_all(
+            "SELECT * FROM smc_zones WHERE symbol=? AND available_from_utc <= ? ORDER BY available_from_utc DESC LIMIT 40",
+            (sym, close_utc or open_utc),
+        )
+        smc_events = run_db.query_all(
+            "SELECT * FROM smc_events WHERE symbol=? AND confirmed_at_utc <= ? ORDER BY confirmed_at_utc DESC LIMIT 40",
+            (sym, close_utc or open_utc),
+        )
+        smc_orders = run_db.query_all(
+            "SELECT * FROM orders WHERE symbol=? AND order_kind='LIMIT' ORDER BY rowid DESC LIMIT 20",
+            (sym,),
+        )
+    except Exception:
+        smc_zones, smc_events, smc_orders = [], [], []
+    dealing_range_ctx = None
+    try:
+        sel_ctx = json.loads((selected_setup or {}).get("context_json") or "{}")
+        dealing_range_ctx = sel_ctx.get("dealing_range")
+    except Exception:
+        dealing_range_ctx = None
     levels_enriched: list[dict[str, Any]] = []
     for lv in levels:
         d = dict(lv)
@@ -1520,6 +1638,11 @@ def get_backtest_trade_chart(
         "pivots": pivots,
         "m1_pivots": m1_pivots,
         "m15_pivots": m15_pivots,
+        "h1_pivots": h1_pivots,
+        "smc_zones": smc_zones,
+        "smc_events": smc_events,
+        "smc_orders": smc_orders,
+        "dealing_range": dealing_range_ctx,
         "opening_ranges": ors,
         "engine_version": trade_enriched["engine_version"],
         "setups": setups,
@@ -1543,7 +1666,7 @@ def get_backtest_setup_chart(
     timeframe: str = "M1",
 ) -> dict[str, Any]:
     """Reconstruye visualmente cualquier setup (ejecutado, invalidado o rechazado) sin lookahead."""
-    if timeframe not in ("M1", "M5", "M15", "H1"):
+    if timeframe not in ("M1", "M5", "M15", "H1", "H4"):
         raise ValueError("Temporalidad no válida")
     row = store.get_run(run_id)
     if row is None:
@@ -1569,15 +1692,19 @@ def get_backtest_setup_chart(
     else:
         t_start = t_end = int(datetime.fromisoformat(str(setup_d.get("created_utc") or utc_iso_now())).astimezone(UTC).timestamp())
 
-    if timeframe in ("H1", "M15"):
-        pre_s, post_s = 24 * 3600, 3 * 3600
+    if timeframe in ("H4", "H1", "M15"):
+        pre_s, post_s = (72 * 3600, 12 * 3600) if timeframe == "H4" else (24 * 3600, 3 * 3600)
     elif timeframe == "M5":
         pre_s, post_s = 8 * 3600, 2 * 3600
     else:
         pre_s, post_s = 5400, 2400
 
-    bars_df = warehouse.load_bars_df(sym, timeframe, t_start - pre_s, t_end + post_s)
-    bars_list = _df_to_bars(bars_df, sym, timeframe)
+    if timeframe == "H4":
+        h1_df = warehouse.load_bars_df(sym, "H1", t_start - pre_s, t_end + post_s)
+        bars_list = build_causal_h4_bars(_df_to_bars(h1_df, sym, "H1"), t_end + post_s)
+    else:
+        bars_df = warehouse.load_bars_df(sym, timeframe, t_start - pre_s, t_end + post_s)
+        bars_list = _df_to_bars(bars_df, sym, timeframe)
     seen_t: set[int] = set()
     bars_payload: list[dict[str, Any]] = []
     for b in sorted(bars_list, key=lambda x: x.open_time):
@@ -1616,6 +1743,29 @@ def get_backtest_setup_chart(
         "SELECT * FROM pivots WHERE symbol=? AND timeframe='M15' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
         (sym, cutoff_utc),
     )
+    h1_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='H1' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 20",
+        (sym, cutoff_utc),
+    )
+    try:
+        smc_zones = run_db.query_all(
+            "SELECT * FROM smc_zones WHERE symbol=? AND available_from_utc <= ? ORDER BY available_from_utc DESC LIMIT 40",
+            (sym, cutoff_utc),
+        )
+        smc_events = run_db.query_all(
+            "SELECT * FROM smc_events WHERE symbol=? AND confirmed_at_utc <= ? ORDER BY confirmed_at_utc DESC LIMIT 40",
+            (sym, cutoff_utc),
+        )
+        smc_orders = run_db.query_all(
+            "SELECT * FROM orders WHERE symbol=? AND order_kind='LIMIT' ORDER BY rowid DESC LIMIT 20",
+            (sym,),
+        )
+    except Exception:
+        smc_zones, smc_events, smc_orders = [], [], []
+    try:
+        dr_ctx = json.loads(setup_d.get("context_json") or "{}").get("dealing_range")
+    except Exception:
+        dr_ctx = None
     ors = run_db.query_all(
         "SELECT * FROM opening_ranges WHERE symbol=? AND start_utc <= ? ORDER BY start_utc DESC LIMIT 5",
         (sym, cutoff_utc),
@@ -1635,6 +1785,11 @@ def get_backtest_setup_chart(
         "pivots": pivots,
         "m1_pivots": m1_pivots,
         "m15_pivots": m15_pivots,
+        "h1_pivots": h1_pivots,
+        "smc_zones": smc_zones,
+        "smc_events": smc_events,
+        "smc_orders": smc_orders,
+        "dealing_range": dr_ctx,
         "opening_ranges": ors,
         "engine_version": str(setup_d.get("engine_version") or row.get("engine_version") or ENGINE_VERSION),
         "setups": [setup_d],
@@ -1663,8 +1818,22 @@ def export_backtest_data(store: BacktestStore, run_id: str, kind: str) -> tuple[
             "expected_rr", "risk_usd", "gross_pnl", "commission_total", "swap_total",
             "fee_total", "net_pnl", "mfe_usd", "mae_usd", "mfe_r", "mae_r",
             "close_reason", "session_name", "verification_status",
+            "setup_type", "tp_method", "order_ticket", "limit_emitted_utc",
+            "target_liquidity_id", "h4_bias", "h1_bias", "m15_bias",
             "open_time_utc", "open_time_arg", "close_time_utc", "close_time_arg", "duration_seconds",
         ]
+    elif kind == "orders":
+        row = store.get_run(run_id)
+        _, dp = _resolve_run_files(store, row)
+        run_db = Database(dp, read_only=True)
+        rows = run_db.query_all("SELECT * FROM orders ORDER BY rowid ASC")
+        cols = list(rows[0].keys()) if rows else ["order_ticket"]
+    elif kind == "smc_zones":
+        row = store.get_run(run_id)
+        _, dp = _resolve_run_files(store, row)
+        run_db = Database(dp, read_only=True)
+        rows = run_db.query_all("SELECT * FROM smc_zones ORDER BY available_from_utc ASC")
+        cols = list(rows[0].keys()) if rows else ["zone_id"]
     elif kind == "daily":
         rows = rep.get("daily_breakdown") or []
         cols = ["date", "weekday", "status", "trades", "wins", "losses", "net_usd", "costs_usd", "equity_end", "target_100_met"]

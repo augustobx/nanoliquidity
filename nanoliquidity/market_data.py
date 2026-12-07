@@ -8,6 +8,7 @@ from typing import Any
 
 from .models import Bar, QuoteTick, SymbolSpec
 from .mt5_gateway import MT5Gateway
+from .smc_core import build_causal_h4_bars
 from .time_utils import TIMEFRAME_SECONDS, TZ_NY, UTC
 
 
@@ -132,14 +133,20 @@ class MarketDataService:
                 market_open = True
                 quote_reason = "Cotización fresca y mercado abierto"
 
-        # Cargar velas históricas suficientes para sesiones, PDH/PDL, estructura H1 y M1/M5
-        counts = {"M1": 2000, "M5": 1500, "M15": 600, "H1": 300}
+        # Cargar velas históricas suficientes para sesiones, PDH/PDL, estructura H4/H1 y M1/M5
+        counts = {"M1": 2000, "M5": 1500, "M15": 600, "H1": 400, "H4": 200}
         all_bars: dict[str, list[Bar]] = {}
         closed_bars: dict[str, list[Bar]] = {}
         data_gaps: dict[str, list[str]] = {}
 
         for tf, count in counts.items():
             raw = self.gw.get_bars(symbol, broker_symbol, tf, count)
+            if (raw is None or len(raw) == 0) and tf == "H4":
+                # Respaldo causal determinista cuando H4 no se provee directamente (e.g. almacén Parquet M1..H1)
+                syn_h4 = build_causal_h4_bars(closed_bars.get("H1", []), int(now_utc))
+                all_bars["H4"] = syn_h4
+                closed_bars["H4"] = syn_h4
+                continue
             if raw is None or len(raw) == 0:
                 all_bars[tf] = []
                 closed_bars[tf] = []
