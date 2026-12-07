@@ -115,6 +115,8 @@ class NanoLiquidityEngine:
         self.last_config_mtime: float = self.cfg_path.stat().st_mtime if self.cfg_path.exists() else 0.0
         self.persisted_levels: dict[str, dict[str, LiquidityLevel]] = {"XAUUSD": {}, "NAS100": {}}
         self._cached_sessions_levels: dict[str, tuple[tuple[int, int], list[Any], list[LiquidityLevel]]] = {}
+        self._mixed_smc_levels: dict[str, dict[str, LiquidityLevel]] = {"XAUUSD": {}, "NAS100": {}}
+        self._mixed_smc_cache: dict[str, tuple[tuple[int, ...], list[Any], list[LiquidityLevel]]] = {}
         self._last_persisted_bar: dict[tuple[str, str], int] = {}
         self._last_or_status_persisted: str = ""
         self._last_modality_live: dict[str, Any] = {}
@@ -320,7 +322,7 @@ class NanoLiquidityEngine:
                     f_w = feeds.get(sym_w)
                     self._cancel_stale_smc_orders(
                         symbol=sym_w,
-                        levels=list(self.persisted_levels.get(sym_w, {}).values()),
+                        levels=self._smc_boundary_levels(sym_w),
                         feed=f_w,
                         news_block=news_block,
                         wc=wc_w,
@@ -1306,6 +1308,40 @@ class NanoLiquidityEngine:
                     ),
                 )
 
+    def _legacy_enabled_for_symbol(self, symbol: str) -> bool:
+        mods = self.cfg["modalities"]
+        ids = (ModalityId.GOLD_LIQUIDITY_TREND.value, ModalityId.GOLD_LIQUIDITY_FREE.value) if symbol == "XAUUSD" else (ModalityId.NASDAQ_OPENING_RANGE.value,)
+        return any(bool(mods.get(mid, {}).get("enabled", False)) for mid in ids)
+
+    def _smc_boundary_levels(self, symbol: str) -> list[LiquidityLevel]:
+        inventory = self._mixed_smc_levels if self._legacy_enabled_for_symbol(symbol) else self.persisted_levels
+        return list(inventory.get(symbol, {}).values())
+
+    def _isolated_smc_levels(self, symbol: str, feed: SymbolFeedSnapshot, now_ts: int, cal_holidays: Any) -> list[LiquidityLevel]:
+        """Rebuild from market data, never from objects mutated by legacy scanners."""
+        assert feed.spec is not None
+        bars = feed.bars
+        key = tuple(bars[tf][-1].close_time if bars.get(tf) else 0 for tf in ("M5", "M15", "H1", "H4"))
+        cached = self._mixed_smc_cache.get(symbol)
+        if cached is not None and cached[0] == key and not any(
+            ss.status == "FORMING" and now_ts >= ss.end_utc for ss in cached[1]
+        ) and not any(
+            lv.expires_at_utc is not None and now_ts >= lv.expires_at_utc
+            and lv.status in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED, LevelStatus.REACHED, LevelStatus.SWEPT)
+            for lv in cached[2]
+        ):
+            return cached[2]
+        sessions, levels = compute_sessions_and_liquidity(
+            symbol, bars.get("M5", []), now_ts, feed.spec.trade_tick_size,
+            int(self.cfg["strategy_liquidity"]["level_consolidate_ticks"]),
+            self._mixed_smc_levels[symbol],
+            m15_bars=bars.get("M15", []), calendar_holidays=cal_holidays,
+            cfg=self.cfg, h1_bars=bars.get("H1", []), h4_bars=bars.get("H4", []),
+        )
+        self._mixed_smc_levels[symbol].update({lv.level_id: lv for lv in levels})
+        self._mixed_smc_cache[symbol] = (key, sessions, levels)
+        return levels
+
     def _run_smc_for_symbol(
         self,
         *,
@@ -1329,6 +1365,12 @@ class NanoLiquidityEngine:
             smc_sym_enabled = bool((mods_cfg.get(ModalityId.NAS100_SMC_REVERSAL.value) or {}).get("enabled", False) or (mods_cfg.get(ModalityId.NAS100_SMC_CONTINUATION.value) or {}).get("enabled", False))
         if not smc_sym_enabled and not any(w["symbol"] == symbol for w in self.get_active_limit_watches()):
             return {}
+        mixed = self._legacy_enabled_for_symbol(symbol)
+        if mixed:
+            levels = self._isolated_smc_levels(symbol, feed, now_ts, cal_holidays)
+        # The canonical table is SMC's inventory for SMC-only runs. In mixed
+        # runs keep legacy persistence untouched; SMC uses its own inventory.
+        prior_status = {lv.level_id: (lv.status, lv.reached_at_utc, lv.swept_at_utc, lv.consumed_at_utc, lv.expired_at_utc) for lv in levels} if not mixed else {}
         spread_px = (feed.quote.ask - feed.quote.bid) if feed.quote is not None else 0.0
         t_smc0 = time.perf_counter_ns()
         smc_sigs, smc_trs, smc_info = self.smc_engine.process_closed_bars(
@@ -1345,6 +1387,10 @@ class NanoLiquidityEngine:
             calendar_holidays=cal_holidays,
         )
         self.perf_stats["smc_engine_ns"] += time.perf_counter_ns() - t_smc0
+        if not mixed:
+            changed = [lv for lv in levels if prior_status.get(lv.level_id) != (lv.status, lv.reached_at_utc, lv.swept_at_utc, lv.consumed_at_utc, lv.expired_at_utc)]
+            if changed:
+                self._persist_levels(symbol, changed)
 
         # Cancelación causal de órdenes limit SMC vivas si cambia el entorno (noticias, cierre, ventana, invalidación o consumo de liquidez objetivo)
         t_pend0 = time.perf_counter_ns()
@@ -1397,7 +1443,7 @@ class NanoLiquidityEngine:
                 if news_block.blocked or wc_w.block_new_entries or not win_ok:
                     self._cancel_stale_smc_orders(
                         symbol=sym_w,
-                        levels=list(self.persisted_levels.get(sym_w, {}).values()),
+                        levels=self._smc_boundary_levels(sym_w),
                         feed=None,
                         news_block=news_block,
                         wc=wc_w,
