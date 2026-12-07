@@ -106,3 +106,53 @@ def test_orb_scanner_guard_is_present_in_engine():
                 for statement in node.body for ch in ast.walk(statement))
     ]
     assert len(calls) == 1
+
+
+def test_warmup_iso_signal_filter_without_date_filters():
+    from datetime import timezone
+
+    start = int(datetime(2026, 12, 1, 12, tzinfo=timezone.utc).timestamp())
+    def signal(epoch, sid):
+        return {"signal_id": sid, "setup_id": sid, "ts_utc": datetime.fromtimestamp(epoch, timezone.utc).isoformat(),
+                "symbol": "XAUUSD", "modality": ModalityId.XAUUSD_SMC_REVERSAL.value,
+                "direction": "BUY", "accepted": 0, "decision_reason": "Modalidad deshabilitada"}
+    class MemoryRows:
+        def query_all(self, sql):
+            if "FROM signals " in sql:
+                return [signal(start - 1, "warmup"), signal(start, "active")]
+            return []
+
+    active = AccountingService.compute_funnel_report(MemoryRows(), active_start_utc=start)
+    assert active["warmup_excluded"] is True
+    assert active["events_funnel"]["signals_total"] == 1
+    assert active["rejection_breakdown"] == [{"rejection_code": "MODALITY_DISABLED", "total": 1,
+                                               "setups": 0, "signals": 1, "execution": 0}]
+    all_rows = AccountingService.compute_funnel_report(MemoryRows(), active_start_utc=start,
+                                                        filters={"include_warmup": True})
+    assert all_rows["events_funnel"]["signals_total"] == 2
+
+
+def test_mixed_smc_inventory_does_not_mutate_legacy_levels(temp_env, monkeypatch):
+    from nanoliquidity.engine import NanoLiquidityEngine
+    from nanoliquidity.market_data import SymbolFeedSnapshot
+    from tests.conftest import default_xau_spec
+
+    _, cfg_path, cfg, gw = temp_env
+    engine = NanoLiquidityEngine(cfg_path, gw=gw)
+    legacy_level = level("XAUUSD", "HIGH", 100)
+    engine.persisted_levels["XAUUSD"][legacy_level.level_id] = legacy_level
+    def compute(symbol, bars, now, tick, consolidate, existing, **kwargs):
+        lv = existing.get(legacy_level.level_id) or level(symbol, "HIGH", 100)
+        return [], [lv]
+    monkeypatch.setattr("nanoliquidity.engine.compute_sessions_and_liquidity", compute)
+    try:
+        feed = SymbolFeedSnapshot("XAUUSD", "XAUUSD", default_xau_spec(), None, True, True, True, "OK",
+                                  bars={"M5": [bar("XAUUSD", 300, 99, 102, 98, 101)]})
+        smc_levels = engine._isolated_smc_levels("XAUUSD", feed, 600, set())
+        assert smc_levels[0] is not legacy_level
+        advance_smc_liquidity_after_bar(smc_levels, feed.bars["M5"][0], 0.01)
+        assert legacy_level.status == LevelStatus.AVAILABLE
+        assert smc_levels[0].status == LevelStatus.CONSUMED
+        assert engine._isolated_smc_levels("XAUUSD", feed, 600, set())[0].status == LevelStatus.CONSUMED
+    finally:
+        engine.db.close()
