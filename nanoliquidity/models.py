@@ -14,7 +14,7 @@ class OperationalMode(str, Enum):
     BACKTEST = "BACKTEST"
 
 
-ENGINE_VERSION = "1.3.1"
+ENGINE_VERSION = "1.3.2"
 
 
 class ModalityId(str, Enum):

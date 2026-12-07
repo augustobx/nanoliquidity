@@ -16,6 +16,7 @@ Transparencia metodológica:
 
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time
@@ -217,6 +218,7 @@ class SMCStrategyEngine:
         self.last_dealing_ranges: dict[str, DealingRange | None] = {"XAUUSD": None, "NAS100": None}
         self._last_tf_sig: dict[str, tuple[int, int, int, int, int]] = {}
         self._last_opening_gaps: dict[str, list[dict[str, Any]]] = {"XAUUSD": [], "NAS100": []}
+        self.perf_stats: dict[str, int] = {"htf_structures_ns": 0, "zone_updates_ns": 0}
 
     def _smc_cfg(self) -> dict[str, Any]:
         return self.cfg.get("strategy_smc") or {
@@ -340,11 +342,13 @@ class SMCStrategyEngine:
         closed_m5 = [b for b in sorted(m5_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
         closed_m15 = [b for b in sorted(m15_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
         closed_h1 = [b for b in sorted(h1_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
+        t_htf0 = time.perf_counter_ns()
         closed_h4 = (
             [b for b in sorted(h4_bars, key=lambda x: x.open_time) if b.close_time <= now_utc]
             if h4_bars
             else build_causal_h4_bars(closed_h1, now_utc)
         )
+        self.perf_stats["htf_structures_ns"] += time.perf_counter_ns() - t_htf0
 
         tf_sig = (
             closed_m5[-1].close_time if closed_m5 else 0,
@@ -368,10 +372,12 @@ class SMCStrategyEngine:
                 "opening_gaps": list(self._last_opening_gaps.get(symbol, [])),
             }
 
+        t_zn0 = time.perf_counter_ns()
         opening_gaps_dicts = [
             g.to_dict()
             for g in detect_opening_gaps_in_bars(closed_m5, symbol, "M5", now_utc, tick_size=tick_size)[-20:]
         ]
+        self.perf_stats["zone_updates_ns"] += time.perf_counter_ns() - t_zn0
         self._last_opening_gaps[symbol] = opening_gaps_dicts
         self._last_tf_sig[symbol] = tf_sig
 
@@ -388,9 +394,11 @@ class SMCStrategyEngine:
         cont_enabled = bool((self.cfg["modalities"].get(cont_mod) or {}).get("enabled", False))
 
         if len(closed_m5) < 6 or not new_m5_bars:
+            t_htf1 = time.perf_counter_ns()
             h4_ctx = analyze_smc_structure(closed_h4, "H4", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
             h1_ctx = analyze_smc_structure(closed_h1, "H1", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
             m15_ctx = analyze_smc_structure(closed_m15, "M15", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
+            self.perf_stats["htf_structures_ns"] += time.perf_counter_ns() - t_htf1
             m5_ctx = analyze_smc_structure(closed_m5, "M5", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
             dr = compute_dealing_range(h1_ctx, now_utc) or compute_dealing_range(m15_ctx, now_utc)
             self.last_structures[(symbol, "H4")] = h4_ctx
@@ -398,6 +406,7 @@ class SMCStrategyEngine:
             self.last_structures[(symbol, "M15")] = m15_ctx
             self.last_structures[(symbol, "M5")] = m5_ctx
             self.last_dealing_ranges[symbol] = dr
+            t_zn1 = time.perf_counter_ns()
             for f in detect_fvgs_in_bars(closed_m5, symbol, "M5", now_utc, atr_period=atr_p, ttl_hours=zone_ttl_h, tick_size=tick_size)[-80:]:
                 if f.zone_id not in z_map:
                     z_map[f.zone_id] = f
@@ -405,6 +414,7 @@ class SMCStrategyEngine:
                 update_zone_lifecycle(z, closed_m5, now_utc, tick_size=tick_size)
                 if z.status in (ZoneStatus.MITIGATED, ZoneStatus.INVALIDATED, ZoneStatus.EXPIRED) and (now_utc - z.available_from_utc) > 7 * 86400:
                     z_map.pop(zid, None)
+            self.perf_stats["zone_updates_ns"] += time.perf_counter_ns() - t_zn1
             return signals, transitions, {
                 "h4_ctx": h4_ctx, "h1_ctx": h1_ctx, "m15_ctx": m15_ctx, "m5_ctx": m5_ctx,
                 "dealing_range": dr, "liquidity_inventory": classify_liquidity_inventory(levels, now_utc),
@@ -414,7 +424,9 @@ class SMCStrategyEngine:
         # Caché HTF incremental por corte temporal exacto para no interpretar barras M5 previas con futuros cierres H1/H4/M15
         htf_cache: dict[tuple[int, int, int], tuple[SMCStructureContext, SMCStructureContext, SMCStructureContext, DealingRange | None]] = {}
         m5_ctx = analyze_smc_structure(closed_m5, "M5", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
+        t_zn2 = time.perf_counter_ns()
         det_fvgs_all = detect_fvgs_in_bars(closed_m5, symbol, "M5", now_utc, atr_period=atr_p, ttl_hours=zone_ttl_h, tick_size=tick_size)
+        self.perf_stats["zone_updates_ns"] += time.perf_counter_ns() - t_zn2
         m5_atrs = compute_causal_atr(closed_m5, period=atr_p)
         m5_idx_by_open = {b.open_time: i for i, b in enumerate(closed_m5)}
         ev_by_break_bar: dict[int, list[SMCStructureEvent]] = {}
@@ -440,14 +452,17 @@ class SMCStrategyEngine:
             htf_key = (h4_b[-1].close_time if h4_b else 0, h1_b[-1].close_time if h1_b else 0, m15_b[-1].close_time if m15_b else 0)
             cached_htf = htf_cache.get(htf_key)
             if cached_htf is None:
+                t_htf2 = time.perf_counter_ns()
                 h4_ctx = analyze_smc_structure(h4_b, "H4", bar_cutoff, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
                 h1_ctx = analyze_smc_structure(h1_b, "H1", bar_cutoff, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
                 m15_ctx = analyze_smc_structure(m15_b, "M15", bar_cutoff, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
                 dr = compute_dealing_range(h1_ctx, bar_cutoff) or compute_dealing_range(m15_ctx, bar_cutoff)
+                self.perf_stats["htf_structures_ns"] += time.perf_counter_ns() - t_htf2
                 htf_cache[htf_key] = (h4_ctx, h1_ctx, m15_ctx, dr)
             else:
                 h4_ctx, h1_ctx, m15_ctx, dr = cached_htf
 
+            t_zn3 = time.perf_counter_ns()
             for f in det_fvgs_all:
                 if f.available_from_utc <= bar_cutoff and f.zone_id not in z_map:
                     z_map[f.zone_id] = f
@@ -455,6 +470,7 @@ class SMCStrategyEngine:
                 update_zone_lifecycle(z, closed_m5_b, bar_cutoff, tick_size=tick_size)
                 if z.status in (ZoneStatus.MITIGATED, ZoneStatus.INVALIDATED, ZoneStatus.EXPIRED) and (bar_cutoff - z.available_from_utc) > 7 * 86400:
                     z_map.pop(zid, None)
+            self.perf_stats["zone_updates_ns"] += time.perf_counter_ns() - t_zn3
 
             win_ok, win_reason = check_smc_trading_window(symbol, bar_cutoff, self.cfg, calendar_holidays=calendar_holidays)
 

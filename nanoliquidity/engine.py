@@ -121,6 +121,12 @@ class NanoLiquidityEngine:
         self.event_adapter = RuntimeEventAdapter()
         self._cycle_count: int = 0
         self._running = False
+        self._watches_cache_seq: int = -1
+        self._watches_cache: list[dict[str, Any]] = []
+        self._persisted_zone_sig: dict[str, tuple[Any, ...]] = {}
+        self._persisted_setup_sig: dict[str, tuple[Any, ...]] = {}
+        self._persisted_smc_events: set[str] = set()
+        self.perf_stats: dict[str, int] = {"smc_engine_ns": 0, "pending_orders_ns": 0, "persist_smc_ns": 0}
 
     def startup(self, now_utc: int | None = None) -> None:
         """Inicializa conexión MT5, verifica cuenta, recupera estado y reconcilia posiciones."""
@@ -304,8 +310,10 @@ class NanoLiquidityEngine:
                     self.execution.close_position_verified(pid, CloseReason.WEEKLY_CLOSE, now_ts)
 
         # Cancelación temprana de órdenes limit SMC vivas en eventos de noticias/cierre/fin de ventana incluso si falla el feed
-        has_active_limits = bool(self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' LIMIT 1"))
+        active_watches = self.get_active_limit_watches()
+        has_active_limits = bool(active_watches)
         if acct.ok and not lock_reason and has_active_limits:
+            t_pend0 = time.perf_counter_ns()
             for sym_w in ("XAUUSD", "NAS100"):
                 wc_w = weekly_statuses.get(sym_w)
                 if wc_w is not None and (news_block.blocked or wc_w.block_new_entries or not check_smc_trading_window(sym_w, now_ts, self.cfg, calendar_holidays=cal_holidays)[0]):
@@ -319,13 +327,12 @@ class NanoLiquidityEngine:
                         cal_holidays=cal_holidays,
                         now_ts=now_ts,
                     )
+            self.perf_stats["pending_orders_ns"] += time.perf_counter_ns() - t_pend0
 
         # 6) Clasificar eventos discretos compartidos (evita recalcular estructura en ticks redundantes sin cambios)
 
         bars_map = {sym: feeds[sym].bars for sym in feeds if feeds[sym].spec is not None}
-        has_open_pos = bool(self.db.query_one("SELECT 1 FROM positions WHERE status='OPEN' LIMIT 1")) or bool(
-            self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' LIMIT 1")
-        )
+        has_open_pos = bool(self.db.query_one("SELECT 1 FROM positions WHERE status='OPEN' LIMIT 1")) or has_active_limits
         has_active_setups = any(
             s.state not in (SetupState.SETUP_INVALIDATED, SetupState.SETUP_EXPIRED, SetupState.POSITION_CLOSED, SetupState.READY_TO_EXECUTE)
             for s in list(self.gold_engine.active_setups.values()) + list(self.orb_engine.active_setups.values()) + list(self.smc_engine.active_setups.values())
@@ -1311,9 +1318,10 @@ class NanoLiquidityEngine:
             smc_sym_enabled = bool((mods_cfg.get(ModalityId.XAUUSD_SMC_REVERSAL.value) or {}).get("enabled", False) or (mods_cfg.get(ModalityId.XAUUSD_SMC_CONTINUATION.value) or {}).get("enabled", False))
         else:
             smc_sym_enabled = bool((mods_cfg.get(ModalityId.NAS100_SMC_REVERSAL.value) or {}).get("enabled", False) or (mods_cfg.get(ModalityId.NAS100_SMC_CONTINUATION.value) or {}).get("enabled", False))
-        if not smc_sym_enabled and not self.db.query_one("SELECT 1 FROM orders WHERE order_kind='LIMIT' AND state='PLACED' AND symbol=? LIMIT 1", (symbol,)):
+        if not smc_sym_enabled and not any(w["symbol"] == symbol for w in self.get_active_limit_watches()):
             return {}
         spread_px = (feed.quote.ask - feed.quote.bid) if feed.quote is not None else 0.0
+        t_smc0 = time.perf_counter_ns()
         smc_sigs, smc_trs, smc_info = self.smc_engine.process_closed_bars(
             symbol=symbol,
             m1_bars=feed.bars.get("M1", []),
@@ -1327,9 +1335,12 @@ class NanoLiquidityEngine:
             observed_spread_px=spread_px,
             calendar_holidays=cal_holidays,
         )
+        self.perf_stats["smc_engine_ns"] += time.perf_counter_ns() - t_smc0
 
         # Cancelación causal de órdenes limit SMC vivas si cambia el entorno (noticias, cierre, ventana, invalidación o consumo de liquidez objetivo)
+        t_pend0 = time.perf_counter_ns()
         self._cancel_stale_smc_orders(symbol=symbol, levels=levels, feed=feed, news_block=news_block, wc=wc, cal_holidays=cal_holidays, now_ts=now_ts)
+        self.perf_stats["pending_orders_ns"] += time.perf_counter_ns() - t_pend0
 
         if smc_trs or smc_sigs or (self._cycle_count % 12 == 0):
             self._persist_smc_data(symbol, smc_trs, smc_info, now_ts)
@@ -1352,28 +1363,73 @@ class NanoLiquidityEngine:
             return self._build_smc_live_views(symbol, feed, levels, smc_info, news_block, wc, budget_snap, now_ts)
         return {}
 
+    def process_boundary_limit_cancellations(self, now_ts: int) -> None:
+        """Evalúa cancelaciones de órdenes limit pendientes exactamente en un borde horario/noticias sin anticipar ticks futuros."""
+        watches = self.get_active_limit_watches()
+        if not watches:
+            return
+        t_pend0 = time.perf_counter_ns()
+        try:
+            refresh_sec = int(self.cfg["news"]["refresh_interval_minutes"]) * 60
+            if now_ts - self.last_calendar_refresh_utc >= refresh_sec:
+                self.calendar.refresh(now_ts)
+                self.last_calendar_refresh_utc = now_ts
+            news_block = self.calendar.evaluate_block(now_ts)
+            today_ny_dt = datetime.fromtimestamp(now_ts, tz=UTC).astimezone(TZ_NY).date()
+            holiday_titles = self.calendar.get_holidays_for_date(today_ny_dt.isoformat())
+            cal_holidays: set[date] = {today_ny_dt} if holiday_titles else set()
+            active_syms = {str(w["symbol"]) for w in watches}
+            for sym_w in ("XAUUSD", "NAS100"):
+                if sym_w not in active_syms:
+                    continue
+                spec_w = self.gw.ensure_symbol(sym_w)
+                wc_w = resolve_effective_weekly_close(self.cfg, sym_w, spec_w, now_ts, holiday_titles=holiday_titles)
+                win_ok, _ = check_smc_trading_window(sym_w, now_ts, self.cfg, calendar_holidays=cal_holidays)
+                if news_block.blocked or wc_w.block_new_entries or not win_ok:
+                    self._cancel_stale_smc_orders(
+                        symbol=sym_w,
+                        levels=list(self.persisted_levels.get(sym_w, {}).values()),
+                        feed=None,
+                        news_block=news_block,
+                        wc=wc_w,
+                        cal_holidays=cal_holidays,
+                        now_ts=now_ts,
+                    )
+        finally:
+            self.perf_stats["pending_orders_ns"] += time.perf_counter_ns() - t_pend0
+
     def get_active_limit_watches(self) -> list[dict[str, Any]]:
         """Retorna umbrales numéricos (limit/SL/TP) de órdenes LIMIT activas para despertar al planificador cronológico."""
-        rows = self.db.query_all("SELECT symbol, direction, requested_price, sl_price, tp_price, context_snapshot_json FROM orders WHERE order_kind='LIMIT' AND state='PLACED'")
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            ctx = {}
-            try:
-                ctx = json.loads(r.get("context_snapshot_json") or "{}")
-            except Exception:
+        t_pend0 = time.perf_counter_ns()
+        try:
+            tx_seq = getattr(self.db, "tx_seq", -1)
+            if tx_seq >= 0 and tx_seq == self._watches_cache_seq:
+                return list(self._watches_cache)
+            rows = self.db.query_all("SELECT symbol, direction, requested_price, sl_price, tp_price, context_snapshot_json FROM orders WHERE order_kind='LIMIT' AND state='PLACED'")
+            out: list[dict[str, Any]] = []
+            for r in rows:
                 ctx = {}
-            emitted_s = int(ctx.get("limit_emitted_utc") or 0)
-            out.append(
-                {
-                    "symbol": str(r["symbol"]),
-                    "direction": str(r["direction"]),
-                    "limit": float(r["requested_price"]),
-                    "sl": float(r["sl_price"] or 0.0),
-                    "tp": float(r["tp_price"] or 0.0),
-                    "after_ms": emitted_s * 1000 if emitted_s > 0 else 0,
-                }
-            )
-        return out
+                try:
+                    ctx = json.loads(r.get("context_snapshot_json") or "{}")
+                except Exception:
+                    ctx = {}
+                emitted_s = int(ctx.get("limit_emitted_utc") or 0)
+                out.append(
+                    {
+                        "symbol": str(r["symbol"]),
+                        "direction": str(r["direction"]),
+                        "limit": float(r["requested_price"]),
+                        "sl": float(r["sl_price"] or 0.0),
+                        "tp": float(r["tp_price"] or 0.0),
+                        "after_ms": emitted_s * 1000 if emitted_s > 0 else 0,
+                    }
+                )
+            if tx_seq >= 0:
+                self._watches_cache = list(out)
+                self._watches_cache_seq = tx_seq
+            return out
+        finally:
+            self.perf_stats["pending_orders_ns"] += time.perf_counter_ns() - t_pend0
 
     def _cancel_stale_smc_orders(
         self,
@@ -1433,49 +1489,89 @@ class NanoLiquidityEngine:
         smc_info: dict[str, Any],
         now_ts: int,
     ) -> None:
-        z_map = self.smc_engine.zones_by_sym.get(symbol, {})
-        now_iso = self.clock.iso_now()
-        with self.db.transaction(immediate=True) as conn:
+        t_ps0 = time.perf_counter_ns()
+        try:
+            z_map = self.smc_engine.zones_by_sym.get(symbol, {})
+            zones_dirty: list[tuple[Any, tuple[Any, ...]]] = []
             for z in z_map.values():
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO smc_zones(
-                        zone_id, zone_kind, symbol, timeframe, direction, formed_at_utc, available_from_utc,
-                        expires_at_utc, zone_low, zone_high, midpoint, wick_low, wick_high,
-                        displacement_ratio, associated_break_id, status, first_touch_utc,
-                        mitigated_at_utc, invalidated_at_utc, expired_at_utc, invalidation_reason, updated_utc
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        z.zone_id,
-                        "OB" if hasattr(z, "wick_low") else "FVG",
-                        z.symbol,
-                        z.timeframe,
-                        z.direction,
-                        z.formed_at_utc,
-                        z.available_from_utc,
-                        z.expires_at_utc,
-                        z.zone_low,
-                        z.zone_high,
-                        z.midpoint,
-                        getattr(z, "wick_low", None),
-                        getattr(z, "wick_high", None),
-                        float(z.displacement_ratio),
-                        z.associated_break_id,
-                        z.status.value,
-                        z.first_touch_utc,
-                        z.mitigated_at_utc,
-                        z.invalidated_at_utc,
-                        z.expired_at_utc,
-                        z.invalidation_reason,
-                        now_iso,
-                    ),
+                sig = (
+                    z.status.value,
+                    z.first_touch_utc,
+                    z.mitigated_at_utc,
+                    z.invalidated_at_utc,
+                    z.expired_at_utc,
+                    z.invalidation_reason,
                 )
+                if self._persisted_zone_sig.get(z.zone_id) != sig:
+                    zones_dirty.append((z, sig))
+
+            events_dirty: list[Any] = []
             for tf_k in ("H4_ctx", "H1_ctx", "M15_ctx", "M5_ctx"):
                 ctx = smc_info.get(tf_k.lower())
                 if ctx is None:
                     continue
                 for ev in ctx.events[-15:]:
+                    if ev.event_id not in self._persisted_smc_events:
+                        events_dirty.append(ev)
+
+            setups_dirty: list[tuple[Any, tuple[Any, ...]]] = []
+            for s in self.smc_engine.active_setups.values():
+                if s.symbol != symbol:
+                    continue
+                s_sig = (
+                    s.state.value,
+                    s.updated_utc,
+                    s.order_ticket,
+                    s.fvg.zone_id if s.fvg else "",
+                    s.ob.zone_id if s.ob else "",
+                    s.rejection_code,
+                    s.invalid_reason,
+                )
+                if self._persisted_setup_sig.get(s.setup_id) != s_sig:
+                    setups_dirty.append((s, s_sig))
+
+            if not (zones_dirty or events_dirty or setups_dirty or transitions):
+                return
+
+            now_iso = self.clock.iso_now()
+            with self.db.transaction(immediate=True) as conn:
+                for z, z_sig in zones_dirty:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO smc_zones(
+                            zone_id, zone_kind, symbol, timeframe, direction, formed_at_utc, available_from_utc,
+                            expires_at_utc, zone_low, zone_high, midpoint, wick_low, wick_high,
+                            displacement_ratio, associated_break_id, status, first_touch_utc,
+                            mitigated_at_utc, invalidated_at_utc, expired_at_utc, invalidation_reason, updated_utc
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            z.zone_id,
+                            "OB" if hasattr(z, "wick_low") else "FVG",
+                            z.symbol,
+                            z.timeframe,
+                            z.direction,
+                            z.formed_at_utc,
+                            z.available_from_utc,
+                            z.expires_at_utc,
+                            z.zone_low,
+                            z.zone_high,
+                            z.midpoint,
+                            getattr(z, "wick_low", None),
+                            getattr(z, "wick_high", None),
+                            float(z.displacement_ratio),
+                            z.associated_break_id,
+                            z.status.value,
+                            z.first_touch_utc,
+                            z.mitigated_at_utc,
+                            z.invalidated_at_utc,
+                            z.expired_at_utc,
+                            z.invalidation_reason,
+                            now_iso,
+                        ),
+                    )
+                    self._persisted_zone_sig[z.zone_id] = z_sig
+                for ev in events_dirty:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO smc_events(
@@ -1491,82 +1587,84 @@ class NanoLiquidityEngine:
                             1 if ev.is_displacement else 0, ev.reason,
                         ),
                     )
-            for s in self.smc_engine.active_setups.values():
-                if s.symbol != symbol:
-                    continue
-                ctx_d = {
-                    "setup_family": s.setup_family,
-                    "h4_bias": s.h4_bias,
-                    "h1_bias": s.h1_bias,
-                    "m15_bias": s.m15_bias,
-                    "displacement_ratio": round(s.displacement_ratio, 4),
-                    "fvg_id": s.fvg.zone_id if s.fvg else "",
-                    "fvg_zone": [s.fvg.zone_low, s.fvg.zone_high] if s.fvg else None,
-                    "fvg_formed_utc": s.fvg.formed_at_utc if s.fvg else None,
-                    "fvg_available_utc": s.fvg.available_from_utc if s.fvg else None,
-                    "ob_id": s.ob.zone_id if s.ob else "",
-                    "ob_zone": [s.ob.zone_low, s.ob.zone_high] if s.ob else None,
-                    "ob_formed_utc": s.ob.formed_at_utc if s.ob else None,
-                    "ob_available_utc": s.ob.available_from_utc if s.ob else None,
-                    "zone_selection_reason": s.zone_selection_reason,
-                    "dealing_range": s.dealing_range.to_dict() if s.dealing_range else None,
-                    "limit_expiry_utc": s.limit_expiry_utc,
-                    "order_ticket": s.order_ticket,
-                    "checklist": s.build_checklist(now_ts),
-                }
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO setups(
-                        setup_id, modality, symbol, engine_type, direction, state,
-                        source_level_id, source_level_price, source_level_type,
-                        sweep_bar_time, sweep_extreme, reclaim_bar_time, mss_level, mss_bar_time,
-                        trigger_bar_time, entry_est, sl_price, reason,
-                        stage_deadline_utc, shared_key, context_json, created_utc, updated_utc,
-                        rejection_code, setup_family, setup_type, sl_justification_json, engine_version
-                    ) VALUES(?, ?, ?, 'MOTOR_SMC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        s.setup_id,
-                        s.modality,
-                        s.symbol,
-                        s.direction.value,
-                        s.state.value,
-                        s.source_level.level_id if s.source_level else (s.break_event.event_id if s.break_event else None),
-                        s.source_level.price if s.source_level else (s.break_event.broken_swing_price if s.break_event else None),
-                        s.source_level.level_type if s.source_level else (f"BOS_{s.h1_bias}" if s.break_event else s.setup_family),
-                        s.sweep_bar.open_time if s.sweep_bar else None,
-                        s.sweep_extreme,
-                        s.reclaim_bar.open_time if s.reclaim_bar else None,
-                        s.break_event.broken_swing_price if s.break_event else None,
-                        s.displacement_bar.open_time if s.displacement_bar else None,
-                        s.fvg.bar3_open_utc if s.fvg else None,
-                        s.entry_limit_price,
-                        s.sl_price,
-                        s.invalid_reason or s.zone_selection_reason or s.setup_family,
-                        s.limit_expiry_utc or s.stage_deadline_utc,
-                        s.shared_key,
-                        json.dumps(ctx_d, ensure_ascii=False, default=str),
-                        s.created_utc,
-                        s.updated_utc,
-                        s.rejection_code,
-                        s.setup_family,
-                        s.setup_family,
-                        json.dumps(s.sl_audit or {}, ensure_ascii=False, default=str),
-                        ENGINE_VERSION,
-                    ),
-                )
-            for t in transitions:
-                conn.execute(
-                    """
-                    INSERT INTO setup_transitions(
-                        ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json, rejection_code
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        t.ts_utc, t.symbol, t.modality, t.setup_id, t.from_state, t.to_state, t.reason,
-                        json.dumps(t.candles), json.dumps(t.prices), json.dumps(t.decision_data), t.rejection_code,
-                    ),
-                )
+                    self._persisted_smc_events.add(ev.event_id)
+                for s, s_sig in setups_dirty:
+                    ctx_d = {
+                        "setup_family": s.setup_family,
+                        "h4_bias": s.h4_bias,
+                        "h1_bias": s.h1_bias,
+                        "m15_bias": s.m15_bias,
+                        "displacement_ratio": round(s.displacement_ratio, 4),
+                        "fvg_id": s.fvg.zone_id if s.fvg else "",
+                        "fvg_zone": [s.fvg.zone_low, s.fvg.zone_high] if s.fvg else None,
+                        "fvg_formed_utc": s.fvg.formed_at_utc if s.fvg else None,
+                        "fvg_available_utc": s.fvg.available_from_utc if s.fvg else None,
+                        "ob_id": s.ob.zone_id if s.ob else "",
+                        "ob_zone": [s.ob.zone_low, s.ob.zone_high] if s.ob else None,
+                        "ob_formed_utc": s.ob.formed_at_utc if s.ob else None,
+                        "ob_available_utc": s.ob.available_from_utc if s.ob else None,
+                        "zone_selection_reason": s.zone_selection_reason,
+                        "dealing_range": s.dealing_range.to_dict() if s.dealing_range else None,
+                        "limit_expiry_utc": s.limit_expiry_utc,
+                        "order_ticket": s.order_ticket,
+                        "checklist": s.build_checklist(now_ts),
+                    }
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO setups(
+                            setup_id, modality, symbol, engine_type, direction, state,
+                            source_level_id, source_level_price, source_level_type,
+                            sweep_bar_time, sweep_extreme, reclaim_bar_time, mss_level, mss_bar_time,
+                            trigger_bar_time, entry_est, sl_price, reason,
+                            stage_deadline_utc, shared_key, context_json, created_utc, updated_utc,
+                            rejection_code, setup_family, setup_type, sl_justification_json, engine_version
+                        ) VALUES(?, ?, ?, 'MOTOR_SMC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            s.setup_id,
+                            s.modality,
+                            s.symbol,
+                            s.direction.value,
+                            s.state.value,
+                            s.source_level.level_id if s.source_level else (s.break_event.event_id if s.break_event else None),
+                            s.source_level.price if s.source_level else (s.break_event.broken_swing_price if s.break_event else None),
+                            s.source_level.level_type if s.source_level else (f"BOS_{s.h1_bias}" if s.break_event else s.setup_family),
+                            s.sweep_bar.open_time if s.sweep_bar else None,
+                            s.sweep_extreme,
+                            s.reclaim_bar.open_time if s.reclaim_bar else None,
+                            s.break_event.broken_swing_price if s.break_event else None,
+                            s.displacement_bar.open_time if s.displacement_bar else None,
+                            s.fvg.bar3_open_utc if s.fvg else None,
+                            s.entry_limit_price,
+                            s.sl_price,
+                            s.invalid_reason or s.zone_selection_reason or s.setup_family,
+                            s.limit_expiry_utc or s.stage_deadline_utc,
+                            s.shared_key,
+                            json.dumps(ctx_d, ensure_ascii=False, default=str),
+                            s.created_utc,
+                            s.updated_utc,
+                            s.rejection_code,
+                            s.setup_family,
+                            s.setup_family,
+                            json.dumps(s.sl_audit or {}, ensure_ascii=False, default=str),
+                            ENGINE_VERSION,
+                        ),
+                    )
+                    self._persisted_setup_sig[s.setup_id] = s_sig
+                for t in transitions:
+                    conn.execute(
+                        """
+                        INSERT INTO setup_transitions(
+                            ts_utc, symbol, modality, setup_id, from_state, to_state, reason, candles_json, prices_json, decision_data_json, rejection_code
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            t.ts_utc, t.symbol, t.modality, t.setup_id, t.from_state, t.to_state, t.reason,
+                            json.dumps(t.candles), json.dumps(t.prices), json.dumps(t.decision_data), t.rejection_code,
+                        ),
+                    )
+        finally:
+            self.perf_stats["persist_smc_ns"] += time.perf_counter_ns() - t_ps0
 
     def _handle_smc_signal(
         self,

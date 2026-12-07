@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -384,6 +386,10 @@ class Database:
         self._dedupe_cache: dict[tuple[str, str, str, str], str] = {}
         self._keep_open = False if self.read_only else (bool(getattr(self.clock, "is_virtual", False)) if keep_open is None else bool(keep_open))
         self._shared_conn: sqlite3.Connection | None = None
+        self.tx_seq: int = 0
+        self.sql_time_ns: int = 0
+        self.sql_query_count: int = 0
+        self.sql_tx_count: int = 0
         if not self.read_only:
             self.migrate()
 
@@ -418,14 +424,34 @@ class Database:
                     pass
                 self._shared_conn = None
 
+    def backup_to(self, dest_path: str | Path) -> None:
+        """Realiza un respaldo consistente en caliente de la base SQLite mediante sqlite3.Connection.backup()."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        with self._lock:
+            src_conn, should_close = self._get_rw_conn()
+            dst_conn = sqlite3.connect(str(tmp), timeout=10.0)
+            try:
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+                if should_close:
+                    src_conn.close()
+        os.replace(tmp, dest)
+
     @contextmanager
     def transaction(self, immediate: bool = True) -> Iterator[sqlite3.Connection]:
+        t_start = time.perf_counter_ns()
         with self._lock:
             conn, should_close = self._get_rw_conn()
             try:
                 conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield conn
                 conn.execute("COMMIT")
+                self.tx_seq += 1
+                self.sql_tx_count += 1
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
@@ -435,40 +461,51 @@ class Database:
             finally:
                 if should_close:
                     conn.close()
+                self.sql_time_ns += time.perf_counter_ns() - t_start
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        t_start = time.perf_counter_ns()
         with self._lock:
-            if self.read_only:
-                conn = self._raw_connect(read_only=True)
+            try:
+                self.sql_query_count += 1
+                if self.read_only:
+                    conn = self._raw_connect(read_only=True)
+                    try:
+                        rows = conn.execute(sql, params).fetchall()
+                        return [dict(r) for r in rows]
+                    finally:
+                        conn.close()
+                conn, should_close = self._get_rw_conn()
                 try:
                     rows = conn.execute(sql, params).fetchall()
                     return [dict(r) for r in rows]
                 finally:
-                    conn.close()
-            conn, should_close = self._get_rw_conn()
-            try:
-                rows = conn.execute(sql, params).fetchall()
-                return [dict(r) for r in rows]
+                    if should_close:
+                        conn.close()
             finally:
-                if should_close:
-                    conn.close()
+                self.sql_time_ns += time.perf_counter_ns() - t_start
 
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        t_start = time.perf_counter_ns()
         with self._lock:
-            if self.read_only:
-                conn = self._raw_connect(read_only=True)
+            try:
+                self.sql_query_count += 1
+                if self.read_only:
+                    conn = self._raw_connect(read_only=True)
+                    try:
+                        row = conn.execute(sql, params).fetchone()
+                        return dict(row) if row is not None else None
+                    finally:
+                        conn.close()
+                conn, should_close = self._get_rw_conn()
                 try:
                     row = conn.execute(sql, params).fetchone()
                     return dict(row) if row is not None else None
                 finally:
-                    conn.close()
-            conn, should_close = self._get_rw_conn()
-            try:
-                row = conn.execute(sql, params).fetchone()
-                return dict(row) if row is not None else None
+                    if should_close:
+                        conn.close()
             finally:
-                if should_close:
-                    conn.close()
+                self.sql_time_ns += time.perf_counter_ns() - t_start
 
     def migrate(self) -> None:
         now_iso = self.clock.iso_now()

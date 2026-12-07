@@ -71,7 +71,8 @@ from tests.test_backtest_and_parity import _write_bars_to_warehouse
 
 def _smc_cfg(tmp_path: Path, *, enabled_mods: list[str] | None = None) -> tuple[Path, dict]:
     """Construye configuración V1.3 aislada en tmp_path con SMC habilitado y V1.2 opcional."""
-    cfg = copy.deepcopy(load_config(ROOT_DIR / "config.json"))
+    _base_cfg = ROOT_DIR / ("config.json" if (ROOT_DIR / "config.json").exists() else "config.example.json")
+    cfg = copy.deepcopy(load_config(_base_cfg))
     cfg["operational_mode"] = "MONITOR_ONLY"
     cfg["db_path"] = str(tmp_path / "v13_test.sqlite3")
     cfg["history_dir"] = str(tmp_path / "history")

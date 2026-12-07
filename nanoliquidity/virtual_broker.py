@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -78,6 +79,7 @@ class VirtualBrokerGateway:
         self.rejected_orders: list[dict[str, Any]] = []
         self.discontinuity_events: list[dict[str, Any]] = []
         self.execution_notes: list[dict[str, Any]] = []
+        self.perf_stats: dict[str, int] = {"tick_processing_ns": 0, "limit_step_ns": 0, "price_watch_ns": 0}
 
     def next_pending_arrival_utc(self) -> float | None:
         """Retorna el próximo instante UTC (segundos con precisión ms) de llegada, cancelación diferida o expiración pendiente."""
@@ -102,6 +104,7 @@ class VirtualBrokerGateway:
 
         No toma decisiones estratégicas; simplemente despierta al motor en el tick/vela exacto para que evalúe cancelaciones o gestión.
         """
+        t_pw0 = time.perf_counter_ns()
         if not watches:
             return None
         horizon_ms = int(round(float(horizon_utc) * 1000))
@@ -172,11 +175,13 @@ class VirtualBrokerGateway:
                         break
 
         if best_ms is None:
+            self.perf_stats["price_watch_ns"] += time.perf_counter_ns() - t_pw0
             return None
         if best_cap is not None:
             sym_c, ms_c, idx_c = best_cap
             self._tick_step_cap[sym_c] = (ms_c, idx_c)
             self._watch_watermark_idx[sym_c] = idx_c
+        self.perf_stats["price_watch_ns"] += time.perf_counter_ns() - t_pw0
         return best_ms / 1000.0
 
     def get_position_excursion(self, position_id: int) -> dict[str, Any] | None:
@@ -786,11 +791,15 @@ class VirtualBrokerGateway:
                 cur_u = cur_ms / 1000.0
                 cp_u = cp_ms / 1000.0
                 if self.limit_orders:
+                    t_lim0 = time.perf_counter_ns()
                     self._process_limit_orders_step(cur_ms, cp_ms, cur_u, cp_u)
+                    self.perf_stats["limit_step_ns"] += time.perf_counter_ns() - t_lim0
                 if self.positions:
                     self._apply_rollover_swaps_if_crossed(cur_u, cp_u)
+                    t_tp0 = time.perf_counter_ns()
                     for pos in list(self.positions):
                         self._process_position_ticks(pos, cur_ms, cp_ms, cur_u, cp_u)
+                    self.perf_stats["tick_processing_ns"] += time.perf_counter_ns() - t_tp0
                 cur_ms = cp_ms
 
             self._apply_due_pending_cancels(due_cancels, cp_ms)

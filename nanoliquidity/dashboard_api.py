@@ -25,9 +25,11 @@ from .backtest import (
     BacktestRunner,
     BacktestStore,
     _resolve_run_files,
+    audit_run_recovery,
     export_backtest_data,
     get_backtest_setup_chart,
     get_backtest_trade_chart,
+    get_run_error_diagnostic,
     load_backtest_report,
 )
 from .calendar_service import EconomicCalendarService
@@ -132,7 +134,7 @@ def create_app(
     accounting = AccountingService(db)
     exports = ExportService(db, get_cfg)
 
-    app = FastAPI(title="NanoLiquidity V1.3.1 Dashboard", docs_url=None, redoc_url=None)
+    app = FastAPI(title="NanoLiquidity V1.3.2 Dashboard", docs_url=None, redoc_url=None)
     app.state.cfg_file = cfg_file
     app.state.db = db
     app.state.gw_factory = gw_factory
@@ -1186,6 +1188,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Corrida no encontrada")
         if row["status"] != "PAUSED":
             raise HTTPException(status_code=409, detail=f"La corrida está en estado {row['status']}; solo se reanuda desde PAUSED")
+        rec_audit = audit_run_recovery(bt_store, run_id)
+        if not rec_audit.get("recoverable"):
+            reasons = "; ".join(rec_audit.get("reasons") or ["Checkpoint inconsistente"])
+            raise HTTPException(status_code=409, detail=f"Reanudación segura bloqueada (requiere reinicio): {reasons}")
         raw_cfg = row.get("config") or {}
         bt_cfg = BacktestRunConfig(**raw_cfg)
 
@@ -1210,6 +1216,25 @@ def create_app(
         else:
             bt_store.request_cancel(run_id)
         return {"run_id": run_id, "cancel_requested": True}
+
+    @app.get("/api/backtest/runs/{run_id}/error")
+    def api_backtest_error_diag(run_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        diag = get_run_error_diagnostic(bt_store, run_id)
+        if diag is None:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        return diag
+
+    @app.get("/api/backtest/runs/{run_id}/error/download")
+    def api_backtest_error_download(run_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> Response:
+        diag = get_run_error_diagnostic(bt_store, run_id)
+        if diag is None:
+            raise HTTPException(status_code=404, detail="Corrida no encontrada")
+        raw = json.dumps(diag, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+        return Response(
+            content=raw,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="error_diagnostic_{run_id}.json"'},
+        )
 
     @app.get("/api/backtest/runs/{run_id}")
     def api_backtest_detail(run_id: str, _sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:

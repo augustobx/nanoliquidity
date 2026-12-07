@@ -300,7 +300,7 @@ def test_funnel_excursion_audit_versioning_and_visual_audit_zip(temp_env):
     assert login.status_code == 200
 
     ov = client.get("/api/overview").json()
-    assert ov["engine_version"] == ENGINE_VERSION == "1.3.1"
+    assert ov["engine_version"] == ENGINE_VERSION == "1.3.2"
 
     runs = client.get("/api/backtest/runs").json()["runs"]
     assert any(r["run_id"] == "bt_legacy_v10" and r["engine_version"] == "1.0.0" for r in runs)

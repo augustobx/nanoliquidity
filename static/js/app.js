@@ -1,4 +1,4 @@
-/* SPA Principal NanoLiquidity V1.3.1 — Visual NanoLabs Theme 2 */
+/* SPA Principal NanoLiquidity V1.3.2 — Visual NanoLabs Theme 2 */
 (function () {
   "use strict";
 
@@ -272,7 +272,7 @@
         <div class="nl-login-brand-col">
           <div class="nl-login-area">
             <span class="nl-login-area-dot"></span>
-            <span>NanoLiquidity V1.3.1 · Trading Algorítmico Cuantitativo</span>
+            <span>NanoLiquidity V1.3.2 · Trading Algorítmico Cuantitativo</span>
           </div>
           <div id="nl-login-hero" class="nl-login-hero">
             <h1 class="nl-login-title">NanoLiquidity</h1>
@@ -297,7 +297,7 @@
                 </svg>
               </div>
               <div>
-                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.3.1"}</h2>
+                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.3.2"}</h2>
                 <p class="desc">${isSetup ? "Defina su usuario y contraseña de operador local para proteger el panel." : "Panel de Control Financiero y Auditoría · Tema Claro"}</p>
               </div>
             </div>
@@ -399,7 +399,7 @@
               </div>
             </div>
             <div class="bh-brand-text">
-              <span class="bh-brand-name">NanoLiquidity V1.3.1</span>
+              <span class="bh-brand-name">NanoLiquidity V1.3.2</span>
               <span class="bh-brand-sub">Pepperstone DEMO · XAUUSD &amp; NAS100</span>
             </div>
           </a>
@@ -1088,11 +1088,15 @@
                   const ver = r.engine_version || "1.0.0";
                   const verTone = String(ver).startsWith("1.1") ? "info" : "neutral";
                   const tone = r.status === "COMPLETED" ? "success" : r.status === "RUNNING" || r.status === "QUEUED" ? "info" : r.status === "PAUSED" ? "warning" : "danger";
+                  const errMsg = String(r.error_message || "").trim();
                   return `
                     <tr>
                       <td class="mono"><strong>${esc(r.run_id)}</strong></td>
                       <td>${chip("V" + ver, verTone)}</td>
-                      <td>${chip(r.status + " · " + r.phase, tone)}</td>
+                      <td>
+                        ${chip(r.status + " · " + r.phase, tone)}
+                        ${errMsg ? `<div class="num-neg" style="font-size:11.5px;margin-top:4px;max-width:290px;white-space:normal;word-break:break-word;">${esc(errMsg)}</div>` : ""}
+                      </td>
                       <td class="mono">${r.progress_pct}% (${r.processed_events} / ${r.total_events})</td>
                       <td class="mono">${esc(r.current_arg || "—")}</td>
                       <td class="mono">${r.closed_trades}</td>
@@ -1101,6 +1105,7 @@
                       <td>
                         <div style="display:flex;gap:6px;flex-wrap:wrap;">
                           <button class="bh-btn bh-btn-secondary bh-btn-small bt-view-run" data-rid="${esc(r.run_id)}">Ver</button>
+                          ${r.status === "FAILED" || errMsg ? `<button class="bh-btn bh-btn-danger bh-btn-small bt-view-error" data-rid="${esc(r.run_id)}">Ver error</button>` : ""}
                           ${r.status === "RUNNING" ? `<button class="bh-btn bh-btn-warning bh-btn-small bt-pause-run" data-rid="${esc(r.run_id)}">Pausar</button>` : ""}
                           ${r.status === "PAUSED" ? `<button class="bh-btn bh-btn-primary bh-btn-small bt-resume-run" data-rid="${esc(r.run_id)}">Reanudar</button>` : ""}
                           ${r.status === "RUNNING" || r.status === "PAUSED" || r.status === "QUEUED" ? `<button class="bh-btn bh-btn-danger bh-btn-small bt-cancel-run" data-rid="${esc(r.run_id)}">Cancelar</button>` : ""}
@@ -1405,6 +1410,52 @@
 
   function renderModal() {
     if (!state.modal) return "";
+    if (state.modal.kind === "bt-error") {
+      const d = state.modal.diag || {};
+      const le = d.last_event || {};
+      const pe = d.pending_events || {};
+      const cb = d.clock_and_broker || {};
+      const po = d.positions_and_orders || {};
+      const ra = d.recovery_audit || {};
+      const perf = d.performance_breakdown || {};
+      const rid = esc(d.run_id || state.modal.run_id || "");
+      return `
+        <div class="nl-modal-backdrop" id="nl-modal-bg">
+          <div class="nl-modal" style="max-width:900px;width:95vw;max-height:88vh;overflow-y:auto;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <h3 style="margin:0;">Diagnóstico de Error · <span class="mono">${rid}</span></h3>
+              <div style="display:flex;gap:8px;">
+                <a class="bh-btn bh-btn-primary bh-btn-small" href="/api/backtest/runs/${rid}/error/download">Descargar diagnóstico JSON</a>
+                <button id="nl-modal-cancel" class="bh-btn bh-btn-secondary bh-btn-small">Cerrar</button>
+              </div>
+            </div>
+            <div class="bh-alert bh-alert--danger" style="margin-bottom:12px;">
+              <strong>Error:</strong> ${esc(d.error_message || "Sin detalle")}
+            </div>
+            <div class="nl-audit-strip" style="margin-bottom:12px;">
+              <div class="nl-audit-item"><strong>Fallo (UTC / ART)</strong><span class="mono">${esc(d.failed_at_utc || "—")}<br/>${esc(d.failed_at_arg || "—")}</span></div>
+              <div class="nl-audit-item"><strong>Último Evento Procesado</strong><span class="mono">${esc(d.processed_events ?? "—")} / ${esc(d.total_events ?? "—")}<br/>${esc(le.ts_arg || "—")} (${esc((le.kinds || []).join(", ") || "N/D")})</span></div>
+              <div class="nl-audit-item"><strong>Eventos Pendientes</strong><span class="mono">${esc(pe.remaining_approx ?? "—")} en cola</span></div>
+              <div class="nl-audit-item"><strong>Reloj Virtual / Broker</strong><span class="mono">clock=${esc(cb.virtual_clock_utc ?? "—")}<br/>vb=${esc(cb.vbroker_last_advance_utc ?? "—")}</span></div>
+              <div class="nl-audit-item"><strong>Recuperación Segura</strong><span>${ra.recoverable ? chip("REANUDABLE", "success") : chip("REQUIERE REINICIO", "danger")}<br/><small>${esc((ra.reasons || []).join("; "))}</small></span></div>
+            </div>
+            ${(perf && Object.keys(perf).length) ? `<p style="font-size:12px;color:var(--text-subtle);margin-bottom:10px;"><strong>Rendimiento:</strong> SMC ${esc(perf.smc_engine_ms ?? "—")} ms · SQLite ${esc(perf.sqlite_queries_ms ?? "—")} ms (${esc(perf.sqlite_query_count ?? 0)} q / ${esc(perf.sqlite_tx_count ?? 0)} tx) · HTF ${esc(perf.htf_structures_ms ?? "—")} ms · Zonas ${esc(perf.zone_updates_ms ?? "—")} ms · Ticks ${esc(perf.tick_processing_ms ?? "—")} ms</p>` : ""}
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
+              <div>
+                <h4 style="margin:0 0 6px;">Órdenes y Posiciones (Virtual + SQLite)</h4>
+                <pre style="font-size:11px;max-height:170px;overflow:auto;padding:8px;border-radius:8px;background:var(--bg-surface-muted);margin:0;">${esc(JSON.stringify(po, null, 2))}</pre>
+              </div>
+              <div>
+                <h4 style="margin:0 0 6px;">Próximos Eventos / Reloj y Broker</h4>
+                <pre style="font-size:11px;max-height:170px;overflow:auto;padding:8px;border-radius:8px;background:var(--bg-surface-muted);margin:0;">${esc(JSON.stringify({ clock_and_broker: cb, pending_next: pe.next_events || [], recovery_audit: ra }, null, 2))}</pre>
+              </div>
+            </div>
+            <h4 style="margin:0 0 6px;">Traceback Completo</h4>
+            <pre style="font-size:11.5px;max-height:220px;overflow:auto;padding:10px;border-radius:8px;background:#0f172a;color:#f8fafc;margin:0;white-space:pre-wrap;">${esc(d.traceback || "")}</pre>
+          </div>
+        </div>
+      `;
+    }
     return `
       <div class="nl-modal-backdrop" id="nl-modal-bg">
         <div class="nl-modal">
@@ -1739,15 +1790,25 @@
       });
 
       document.querySelectorAll(".bt-view-run").forEach((b) => b.addEventListener("click", () => fetchBacktestReport(b.getAttribute("data-rid"))));
+      document.querySelectorAll(".bt-view-error").forEach((b) => b.addEventListener("click", async () => {
+        const rid = b.getAttribute("data-rid");
+        try {
+          const diag = await api("/api/backtest/runs/" + encodeURIComponent(rid) + "/error");
+          state.modal = { kind: "bt-error", run_id: rid, diag };
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      }));
       document.querySelectorAll(".bt-pause-run").forEach((b) => b.addEventListener("click", async () => {
         await api("/api/backtest/runs/" + encodeURIComponent(b.getAttribute("data-rid")) + "/pause", { method: "POST", body: "{}" });
         toast("Pausa solicitada", "warning");
         await fetchBacktestOverview();
       }));
       document.querySelectorAll(".bt-resume-run").forEach((b) => b.addEventListener("click", async () => {
-        await api("/api/backtest/runs/" + encodeURIComponent(b.getAttribute("data-rid")) + "/resume", { method: "POST", body: "{}" });
-        toast("Corrida reanudada desde checkpoint", "ok");
-        await fetchBacktestOverview();
+        try {
+          await api("/api/backtest/runs/" + encodeURIComponent(b.getAttribute("data-rid")) + "/resume", { method: "POST", body: "{}" });
+          toast("Corrida reanudada desde checkpoint", "ok");
+          await fetchBacktestOverview();
+        } catch (err) { toast(err.message, "error"); }
       }));
       document.querySelectorAll(".bt-cancel-run").forEach((b) => b.addEventListener("click", async () => {
         await api("/api/backtest/runs/" + encodeURIComponent(b.getAttribute("data-rid")) + "/cancel", { method: "POST", body: "{}" });

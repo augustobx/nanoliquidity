@@ -1,13 +1,17 @@
 # Entornos virtuales y compilados Python
 .venv/
 venv/
+env/
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
 .pytest_tmp/
+.pytest_tmp*/
+.mypy_cache/
+.ruff_cache/
 
-# Base de datos local, locks, almacen Parquet, backtests y logs operativos
+# Bases de datos SQLite, locks, almacenes Parquet, ticks, backtests y checkpoints
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
@@ -17,19 +21,28 @@ __pycache__/
 *.log
 *.parquet
 *.pkl
+*.ckpt
+*.tmp
 logs/
-data/*.sqlite3*
-data/*.json
-data/history/
-data/backtests/
+data/
+bars/
+ticks/
+calendar/
+specs/
+research/outputs/
+research/candidates_audit/outputs/
 
-# Credenciales y configuracion local sensible
+# Credenciales, tokens, API keys y configuraciones locales/privadas
+config.json
 local_auth.json
 .env
+.env.*
 *.pem
 *.key
+*.pfx
+*.p12
 
-# Paquetes generados y reportes temporales
+# Paquetes ZIP de auditoría, cobertura y backups
 *.zip
 .coverage
 htmlcov/

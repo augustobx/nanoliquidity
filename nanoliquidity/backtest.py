@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
 import pickle
+import shutil
+import sqlite3
 import threading
 import time
+import traceback
 import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -171,6 +175,14 @@ class BacktestStore:
                     CREATE INDEX IF NOT EXISTS idx_bt_created ON backtest_runs(created_utc DESC);
                     """
                 )
+                existing_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(backtest_runs)").fetchall()}
+                for col_name, col_ddl in (
+                    ("error_traceback", "TEXT NOT NULL DEFAULT ''"),
+                    ("error_diagnostics_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("perf_stats_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE backtest_runs ADD COLUMN {col_name} {col_ddl}")
             finally:
                 conn.close()
 
@@ -253,11 +265,12 @@ class BacktestStore:
 
     @staticmethod
     def _decode_row(row: dict[str, Any]) -> dict[str, Any]:
-        for k in ("config_json", "code_manifest_json", "coverage_snapshot_json", "metrics_json"):
+        for k in ("config_json", "code_manifest_json", "coverage_snapshot_json", "metrics_json", "error_diagnostics_json", "perf_stats_json"):
             try:
                 row[k.removesuffix("_json")] = json.loads(row.get(k) or "{}")
             except Exception:
                 row[k.removesuffix("_json")] = {}
+        row.setdefault("error_traceback", "")
         tot = int(row.get("total_events") or 0)
         proc = int(row.get("processed_events") or 0)
         row["progress_pct"] = round(100.0 * proc / tot, 2) if tot > 0 else 0.0
@@ -1003,6 +1016,37 @@ class BacktestRunner:
                     ),
                 )
 
+    @staticmethod
+    def _collect_perf_breakdown(
+        engine: NanoLiquidityEngine,
+        vbroker: VirtualBrokerGateway,
+        total_elapsed_s: float,
+    ) -> dict[str, Any]:
+        db_obj = engine.db
+        smc_ns = int(engine.perf_stats.get("smc_engine_ns", 0))
+        pend_ns = int(engine.perf_stats.get("pending_orders_ns", 0))
+        persist_ns = int(engine.perf_stats.get("persist_smc_ns", 0))
+        htf_ns = int(engine.smc_engine.perf_stats.get("htf_structures_ns", 0))
+        zone_ns = int(engine.smc_engine.perf_stats.get("zone_updates_ns", 0))
+        sql_ns = int(getattr(db_obj, "sql_time_ns", 0))
+        tick_ns = int(vbroker.perf_stats.get("tick_processing_ns", 0))
+        limit_step_ns = int(vbroker.perf_stats.get("limit_step_ns", 0))
+        pw_ns = int(vbroker.perf_stats.get("price_watch_ns", 0))
+        return {
+            "total_elapsed_ms": round(total_elapsed_s * 1000.0, 2),
+            "smc_engine_ms": round(smc_ns / 1e6, 2),
+            "sqlite_queries_ms": round(sql_ns / 1e6, 2),
+            "sqlite_query_count": int(getattr(db_obj, "sql_query_count", 0)),
+            "sqlite_tx_count": int(getattr(db_obj, "sql_tx_count", 0)),
+            "htf_structures_ms": round(htf_ns / 1e6, 2),
+            "zone_updates_ms": round(zone_ns / 1e6, 2),
+            "persist_smc_ms": round(persist_ns / 1e6, 2),
+            "tick_processing_ms": round(tick_ns / 1e6, 2),
+            "pending_orders_ms": round((pend_ns + limit_step_ns + pw_ns) / 1e6, 2),
+            "limit_step_ms": round(limit_step_ns / 1e6, 2),
+            "price_watch_ms": round(pw_ns / 1e6, 2),
+        }
+
     def run(
         self,
         cfg: BacktestRunConfig,
@@ -1017,18 +1061,19 @@ class BacktestRunner:
 
         if run_id is None or self.store.get_run(run_id) is None:
             run_id = self.store.create_run(cfg, code_manifest, cov_snap, warmup_start, run_id=run_id)
-        elif resume:
-            self.store.clear_pause(run_id)
 
         run_row = self.store.get_run(run_id)
         if run_row is None:
             raise ValueError(f"Corrida no encontrada: {run_id}")
 
         run_dir = self.store.root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
         report_path, run_db_path = _resolve_run_files(self.store, run_row)
         ckpt_path = run_dir / "checkpoint.pkl"
+        run_db_ckpt_path = run_dir / "run.sqlite3.ckpt"
+        diag_path = run_dir / "error_diagnostic.json"
 
-        # Construir planificador cronológico común (cierres M1/M5/M15/H1 + sesiones/ORB/rollover/noticias + llegadas diferidas)
+        # Construir planificador cronológico común (cierres M1/M5/M15/H1 + sesiones/ORB/rollover/SMC/noticias + llegadas diferidas)
         active_syms = cfg.active_symbols()
         m1_closes_set: set[int] = set()
         m5_bars_by_sym: dict[str, list[Bar]] = {}
@@ -1059,36 +1104,39 @@ class BacktestRunner:
                 if ts_ev > 0:
                     cal_hol_dates.add(datetime.fromtimestamp(ts_ev, tz=UTC).astimezone(TZ_NY).date())
 
+        base_cfg_full = load_config(self.base_cfg_path)
+        base_orb_end = str(base_cfg_full.get("strategy_orb", {}).get("entry_end_ny", "16:00"))
+        base_smc_end = str((base_cfg_full.get("strategy_smc") or {}).get("nas100_entry_end_ny", "16:00"))
+        base_wc_cfg = dict(base_cfg_full.get("weekly_close") or {})
+
         planner = ChronologicalEventPlanner(float(timeline[0]), float(cfg.end_utc), [float(x) for x in timeline])
         planner.schedule_bar_closes(bars_by_sym_tf, warmup_start, cfg.end_utc)
-        base_orb_end = str(load_config(self.base_cfg_path).get("strategy_orb", {}).get("entry_end_ny", "16:00"))
         planner.schedule_session_and_rollover_boundaries(
             warmup_start,
             cfg.end_utc,
             orb_end_ny=base_orb_end,
             calendar_holidays=cal_hol_dates,
+            smc_end_ny=base_smc_end,
+            weekly_close_cfg=base_wc_cfg,
         )
         if cfg.apply_news_filter and cal_events:
             planner.schedule_news_boundaries(cal_events, warmup_start, cfg.end_utc)
 
         total_events = planner.remaining_approx
-        self.store.update_run(
-            run_id,
-            status="RUNNING",
-            phase="SIMULANDO_WARMUP" if cfg.start_utc > warmup_start else "SIMULANDO",
-            started_utc=run_row.get("started_utc") or datetime.now(tz=UTC).isoformat(),
-            total_events=total_events,
-            error_message="",
-        )
 
-        # Restaurar checkpoint si corresponde
+        # Auditoría estricta antes de reanudar checkpoint
         start_idx = 0
         resume_after_utc: float | None = None
         equity_curve: list[dict[str, Any]] = []
         elapsed_prior = float(run_row.get("elapsed_seconds") or 0.0)
         vbroker_state: dict[str, Any] | None = None
         engine_ckpt: dict[str, Any] | None = None
-        if resume and ckpt_path.exists():
+        if resume:
+            rec_audit = audit_run_recovery(self.store, run_id)
+            if not rec_audit.get("recoverable"):
+                reasons = "; ".join(rec_audit.get("reasons") or ["Estado inconsistente con ejecución ininterrumpida"])
+                raise RuntimeError(f"Recuperación segura rechazada para {run_id}: {reasons}. Requiere reinicio.")
+            self.store.clear_pause(run_id)
             with ckpt_path.open("rb") as fh:
                 ck = pickle.load(fh)
             start_idx = int(ck["next_idx"])
@@ -1096,9 +1144,27 @@ class BacktestRunner:
             equity_curve = list(ck["equity_curve"])
             vbroker_state = ck["vbroker_state"]
             engine_ckpt = ck["engine_state"]
+            if ck.get("planner_state"):
+                planner.restore_state(ck["planner_state"])
+            if run_db_ckpt_path.exists():
+                for side_sfx in ("-wal", "-shm"):
+                    sp = Path(str(run_db_path) + side_sfx)
+                    if sp.exists():
+                        sp.unlink()
+                shutil.copy2(run_db_ckpt_path, run_db_path)
             initial_ts = float(resume_after_utc)
         else:
             initial_ts = float(timeline[0])
+
+        self.store.update_run(
+            run_id,
+            status="RUNNING",
+            phase="SIMULANDO_WARMUP" if cfg.start_utc > warmup_start else "SIMULANDO",
+            started_utc=run_row.get("started_utc") or datetime.now(tz=UTC).isoformat(),
+            total_events=total_events,
+            error_message="",
+            error_traceback="",
+        )
 
         clock = VirtualClock(initial_ts)
         vb_cfg = VirtualBrokerConfig(
@@ -1124,7 +1190,7 @@ class BacktestRunner:
             engine.expected_account_key = "Pepperstone-VirtualBacktest:99999999"
             engine._load_persisted_levels()
             engine.calendar.invalidate_cache()
-            engine.last_calendar_refresh_utc = int(timeline[min(start_idx, total_events - 1)])
+            engine.last_calendar_refresh_utc = int(resume_after_utc or timeline[0])
             engine.gold_engine.active_setups = engine_ckpt["gold_active_setups"]
             engine.gold_engine.consumed_level_ids = engine_ckpt["gold_consumed_level_ids"]
             engine.gold_engine.emitted_shared_keys = engine_ckpt["gold_emitted_shared_keys"]
@@ -1145,6 +1211,10 @@ class BacktestRunner:
             engine._last_persisted_bar = engine_ckpt["last_persisted_bar"]
             engine._last_or_status_persisted = engine_ckpt["last_or_status_persisted"]
             engine._cycle_count = engine_ckpt["cycle_count"]
+            engine._persisted_zone_sig = dict(engine_ckpt.get("persisted_zone_sig") or {})
+            engine._persisted_setup_sig = dict(engine_ckpt.get("persisted_setup_sig") or {})
+            engine._persisted_smc_events = set(engine_ckpt.get("persisted_smc_events") or ())
+            engine._watches_cache_seq = -1
         else:
             self._seed_historical_calendar(
                 engine.db,
@@ -1168,55 +1238,67 @@ class BacktestRunner:
         last_ui_report = t0
         last_closed_deals = len([d for d in vbroker.deals if d.entry == 1])
         ckpt_step = max(100, int(cfg.checkpoint_interval_events or 2000))
+        cfg_hash = hashlib.sha256(json.dumps(asdict(cfg), sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        idx = start_idx
+        cur_t = float(initial_ts)
+        cur_ev_kinds: list[str] = []
 
         try:
-            idx = start_idx
             while planner.has_next():
                 t, ev_kinds = planner.pop_next_timestamp()
                 if resume_after_utc is not None and t <= resume_after_utc + 1e-9:
                     continue
-                t_sec = int(t)
-                clock.set_time(float(t))
-                if t >= cfg.start_utc and engine.cfg["operational_mode"] != OperationalMode.BACKTEST.value:
+                cur_t = float(t)
+                cur_ev_kinds = list(ev_kinds)
+                t_sec = int(cur_t)
+                if cur_t >= cfg.start_utc and engine.cfg["operational_mode"] != OperationalMode.BACKTEST.value:
                     engine.cfg["operational_mode"] = OperationalMode.BACKTEST.value
 
-                # En límites de noticias/ventana/cierre semanal, evaluar cancelación justo antes de procesar ticks en >= t
+                # En bordes efectivos (noticias/cierre semanal/fin ventana):
+                # 1) Avanzar broker estrictamente antes de t (t - 0.001) sin fijar aún clock futuro ni correr run_once futuro.
+                # 2) Mover clock hacia adelante a t y evaluar solo cancelaciones de borde efectivas en t.
+                # 3) Sincronizar vbroker.advance_to(t) + clock=t y ejecutar engine.run_once(t_sec).
                 boundary_cancel = any(k in ("NEWS_BLOCK_START", "WEEKLY_CLOSE", "ORB_CUTOFF", "SMC_WINDOW_END") for k in ev_kinds)
-                if boundary_cancel and engine.get_active_limit_watches() and float(t) - 0.001 > vbroker._last_advance_utc:
-                    vbroker.advance_to(float(t) - 0.001)
-                    engine.run_once(t_sec)
+                if boundary_cancel and engine.get_active_limit_watches():
+                    t_pre = cur_t - 0.001
+                    if t_pre > vbroker._last_advance_utc + 1e-9:
+                        vbroker.advance_to(t_pre)
+                    if cur_t > clock.now_utc() + 1e-12:
+                        clock.set_time(cur_t)
+                    engine.process_boundary_limit_cancellations(t_sec)
 
-                vbroker.advance_to(float(t))
+                vbroker.advance_to(cur_t)
                 engine.run_once(t_sec)
 
                 # Si se encoló orden/cancelación diferida por latencia o existe vigilancia de orden LIMIT, despertar en instante exacto
                 next_pend = vbroker.next_pending_arrival_utc()
-                if next_pend is not None and next_pend > float(t) + 1e-6:
+                if next_pend is not None and next_pend > cur_t + 1e-6:
                     planner.push(next_pend, "PENDING_ARRIVAL")
                 watches = engine.get_active_limit_watches()
                 if watches:
                     nxt_t = planner.peek_next_timestamp()
                     horizon = float(nxt_t) if nxt_t is not None else float(cfg.end_utc)
                     watch_u = vbroker.next_price_watch_utc(watches, horizon)
-                    if watch_u is not None and watch_u >= float(t) - 1e-9:
+                    if watch_u is not None and watch_u >= cur_t - 1e-9:
                         planner.push(watch_u, "PRICE_WATCH")
 
                 # Registrar punto de equity ante cierres o muestreo horario en fase activa
                 closed_deals_now = len([d for d in vbroker.deals if d.entry == 1])
-                if t >= cfg.start_utc and (closed_deals_now != last_closed_deals or idx % 60 == 0 or t_sec >= cfg.end_utc):
+                if cur_t >= cfg.start_utc and (closed_deals_now != last_closed_deals or idx % 60 == 0 or t_sec >= cfg.end_utc):
                     eq_now, _ = vbroker._compute_equity_and_margin()
                     equity_curve.append({"time_utc": t_sec, "balance": round(vbroker.balance, 2), "equity": round(eq_now, 2)})
                     last_closed_deals = closed_deals_now
 
-                # Sondeo periódico de pausa/cancelación y guardado de checkpoints
+                # Sondeo periódico de pausa/cancelación y guardado de checkpoints consistentes
                 idx += 1
                 should_check = (idx % 200 == 0) or (not planner.has_next())
                 if should_check:
                     pause_req, cancel_req = self.store.get_flags(run_id)
                     elapsed_now = elapsed_prior + (time.perf_counter() - t0)
-                    phase = "SIMULANDO" if t >= cfg.start_utc else "SIMULANDO_WARMUP"
+                    phase = "SIMULANDO" if cur_t >= cfg.start_utc else "SIMULANDO_WARMUP"
 
                     if cancel_req:
+                        perf_now = self._collect_perf_breakdown(engine, vbroker, elapsed_now)
                         self.store.update_run(
                             run_id,
                             status="CANCELLED",
@@ -1226,12 +1308,24 @@ class BacktestRunner:
                             closed_trades=closed_deals_now,
                             elapsed_seconds=round(elapsed_now, 3),
                             events_per_second=round((idx - start_idx) / max(0.001, time.perf_counter() - t0), 1),
+                            perf_stats_json=json.dumps(perf_now, ensure_ascii=False),
                             finished_utc=datetime.now(tz=UTC).isoformat(),
                         )
                         return {"run_id": run_id, "status": "CANCELLED", "processed_events": idx, "total_events": max(total_events, idx)}
 
                     if pause_req or (idx > start_idx and (idx - start_idx) % ckpt_step == 0):
-                        self._save_checkpoint(ckpt_path, idx, t, equity_curve, vbroker, engine)
+                        self._save_checkpoint(
+                            ckpt_path,
+                            idx,
+                            cur_t,
+                            equity_curve,
+                            vbroker,
+                            engine,
+                            planner=planner,
+                            db_ckpt_path=run_db_ckpt_path,
+                            config_hash=cfg_hash,
+                        )
+                        perf_now = self._collect_perf_breakdown(engine, vbroker, elapsed_now)
                         self.store.update_run(
                             run_id,
                             checkpoint_utc=t_sec,
@@ -1240,6 +1334,7 @@ class BacktestRunner:
                             closed_trades=closed_deals_now,
                             elapsed_seconds=round(elapsed_now, 3),
                             events_per_second=round((idx - start_idx) / max(0.001, time.perf_counter() - t0), 1),
+                            perf_stats_json=json.dumps(perf_now, ensure_ascii=False),
                         )
                         if pause_req:
                             self.store.update_run(run_id, status="PAUSED", phase="PAUSADO")
@@ -1275,6 +1370,7 @@ class BacktestRunner:
 
             total_events = max(total_events, idx)
             elapsed_total = elapsed_prior + (time.perf_counter() - t0)
+            perf_breakdown = self._collect_perf_breakdown(engine, vbroker, elapsed_total)
             report = compute_backtest_report(
                 run_id=run_id,
                 cfg=cfg,
@@ -1289,15 +1385,17 @@ class BacktestRunner:
                 news_events_loaded=len(cal_events),
                 calendar_covered=cal_covered,
             )
+            report["performance_breakdown"] = perf_breakdown
             tmp_rep = report_path.with_suffix(".tmp")
             tmp_rep.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
             os.replace(tmp_rep, report_path)
 
-            if ckpt_path.exists():
-                try:
-                    ckpt_path.unlink()
-                except OSError:
-                    pass
+            for p_clean in (ckpt_path, run_db_ckpt_path):
+                if p_clean.exists():
+                    try:
+                        p_clean.unlink()
+                    except OSError:
+                        pass
 
             self.store.update_run(
                 run_id,
@@ -1309,16 +1407,76 @@ class BacktestRunner:
                 elapsed_seconds=round(elapsed_total, 3),
                 events_per_second=report["summary"]["events_per_second"],
                 metrics_json=json.dumps(report["summary"], ensure_ascii=False),
+                perf_stats_json=json.dumps(perf_breakdown, ensure_ascii=False),
                 finished_utc=datetime.now(tz=UTC).isoformat(),
             )
             return {"run_id": run_id, "status": "COMPLETED", "report": report}
         except Exception as exc:
+            now_fail_dt = datetime.now(tz=UTC)
+            elapsed_fail = elapsed_prior + (time.perf_counter() - t0)
+            tb_txt = traceback.format_exc()
+            closed_fail = len([d for d in vbroker.deals if d.entry == 1])
+            perf_fail = self._collect_perf_breakdown(engine, vbroker, elapsed_fail)
+            try:
+                db_open_pos = engine.db.query_all("SELECT position_id, modality, symbol, direction, volume, entry_price, sl_current, tp_current, open_time_utc, status FROM positions ORDER BY rowid DESC LIMIT 25")
+                db_orders = engine.db.query_all("SELECT order_ticket, order_kind, modality, symbol, direction, requested_price, sl_price, tp_price, state, created_utc, updated_utc FROM orders ORDER BY rowid DESC LIMIT 25")
+            except Exception:
+                db_open_pos, db_orders = [], []
+            diag_payload = {
+                "run_id": run_id,
+                "engine_version": ENGINE_VERSION,
+                "error_message": str(exc),
+                "traceback": tb_txt,
+                "failed_at_utc": now_fail_dt.isoformat(),
+                "failed_at_arg": now_fail_dt.astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART"),
+                "processed_events": int(idx),
+                "total_events": int(max(total_events, idx)),
+                "last_event": {
+                    "ts_utc": float(cur_t),
+                    "ts_arg": datetime.fromtimestamp(float(cur_t), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " ART",
+                    "kinds": list(cur_ev_kinds),
+                },
+                "pending_events": {
+                    "remaining_approx": int(planner.remaining_approx),
+                    "next_events": planner.peek_pending_events(12),
+                },
+                "clock_and_broker": {
+                    "virtual_clock_utc": float(clock.now_utc()),
+                    "vbroker_last_advance_utc": float(vbroker._last_advance_utc),
+                    "vbroker_last_advance_msc": int(vbroker._last_advance_msc),
+                    "vbroker_balance": float(vbroker.balance),
+                    "tick_step_cap": {str(k): list(v) for k, v in vbroker._tick_step_cap.items()},
+                },
+                "positions_and_orders": {
+                    "vbroker_open_positions": [vars(p).copy() for p in vbroker.positions],
+                    "vbroker_limit_orders": [vars(o).copy() for o in vbroker.limit_orders],
+                    "vbroker_pending_orders": [vars(o).copy() for o in vbroker.pending_orders],
+                    "vbroker_pending_cancels": [vars(c).copy() for c in vbroker.pending_cancels],
+                    "db_positions_recent": db_open_pos,
+                    "db_orders_recent": db_orders,
+                },
+                "performance_breakdown": perf_fail,
+            }
+            try:
+                tmp_diag = diag_path.with_suffix(".tmp")
+                tmp_diag.write_text(json.dumps(diag_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+                os.replace(tmp_diag, diag_path)
+            except Exception:
+                pass
             self.store.update_run(
                 run_id,
                 status="FAILED",
                 phase="ERROR",
+                processed_events=int(idx),
+                current_utc=int(cur_t),
+                closed_trades=int(closed_fail),
+                elapsed_seconds=round(elapsed_fail, 3),
+                events_per_second=round((idx - start_idx) / max(0.001, elapsed_fail), 1),
                 error_message=str(exc),
-                finished_utc=datetime.now(tz=UTC).isoformat(),
+                error_traceback=tb_txt,
+                error_diagnostics_json=json.dumps(diag_payload, ensure_ascii=False, default=str),
+                perf_stats_json=json.dumps(perf_fail, ensure_ascii=False),
+                finished_utc=now_fail_dt.isoformat(),
             )
             raise
         finally:
@@ -1332,11 +1490,22 @@ class BacktestRunner:
         equity_curve: list[dict[str, Any]],
         vbroker: VirtualBrokerGateway,
         engine: NanoLiquidityEngine,
+        *,
+        planner: ChronologicalEventPlanner | None = None,
+        db_ckpt_path: Path | None = None,
+        config_hash: str = "",
     ) -> None:
+        if db_ckpt_path is not None:
+            engine.db.backup_to(db_ckpt_path)
         payload = {
+            "checkpoint_format": 2,
+            "engine_version": ENGINE_VERSION,
+            "config_hash": config_hash,
+            "has_db_backup": bool(db_ckpt_path is not None),
             "next_idx": int(next_idx),
             "last_t_utc": float(last_t_utc),
             "equity_curve": equity_curve,
+            "planner_state": planner.export_state() if planner is not None else None,
             "vbroker_state": vbroker.export_state(),
             "engine_state": {
                 "gold_active_setups": engine.gold_engine.active_setups,
@@ -1358,6 +1527,9 @@ class BacktestRunner:
                 "last_persisted_bar": engine._last_persisted_bar,
                 "last_or_status_persisted": engine._last_or_status_persisted,
                 "cycle_count": engine._cycle_count,
+                "persisted_zone_sig": dict(getattr(engine, "_persisted_zone_sig", {})),
+                "persisted_setup_sig": dict(getattr(engine, "_persisted_setup_sig", {})),
+                "persisted_smc_events": set(getattr(engine, "_persisted_smc_events", ())),
             },
         }
         tmp = ckpt_path.with_suffix(".tmp")
@@ -1382,6 +1554,209 @@ def _resolve_run_files(store: BacktestStore, row: dict[str, Any]) -> tuple[Path,
     elif not dp.is_absolute():
         dp = store.root.parent.parent / dp
     return rp, dp
+
+
+def audit_run_recovery(store: BacktestStore, run_id: str) -> dict[str, Any]:
+    """Audita compatibilidad y coherencia entre checkpoint.pkl, run.sqlite3, motor, broker y configuración."""
+    row = store.get_run(run_id)
+    if row is None:
+        return {"run_id": run_id, "recoverable": False, "requires_restart": True, "reasons": ["Corrida no encontrada en el índice"]}
+
+    run_dir = store.root / run_id
+    ckpt_path = run_dir / "checkpoint.pkl"
+    db_ckpt_path = run_dir / "run.sqlite3.ckpt"
+    _, dp = _resolve_run_files(store, row)
+    reasons: list[str] = []
+
+    status = str(row.get("status") or "")
+    if status != "PAUSED":
+        reasons.append(f"La corrida tiene estado {status} (solo es reanudable un PAUSED consistente)")
+    if not ckpt_path.exists():
+        reasons.append("No existe checkpoint.pkl")
+        return {
+            "run_id": run_id,
+            "status": status,
+            "recoverable": False,
+            "requires_restart": True,
+            "reasons": reasons,
+            "checkpoint_meta": None,
+            "db_audit": {},
+        }
+
+    with ckpt_path.open("rb") as fh:
+        ck = pickle.load(fh)
+
+    ck_fmt = int(ck.get("checkpoint_format") or 1)
+    ck_ver = str(ck.get("engine_version") or row.get("engine_version") or "1.0.0")
+    ck_idx = int(ck.get("next_idx") or 0)
+    ck_ts = float(ck.get("last_t_utc") or 0.0)
+    ck_cfg_hash = str(ck.get("config_hash") or "")
+    vb_s = ck.get("vbroker_state") or {}
+    eng_s = ck.get("engine_state") or {}
+    has_planner = bool(ck.get("planner_state"))
+    has_db_bkp = bool(ck.get("has_db_backup")) and db_ckpt_path.exists()
+
+    if ck_fmt < 2:
+        reasons.append(f"Checkpoint formato legado v{ck_fmt} sin respaldo atómico de run.sqlite3 ni cola dinámica del planificador")
+    if not has_db_bkp:
+        reasons.append("Falta copia consistente sincronizada run.sqlite3.ckpt del instante del checkpoint")
+    if not has_planner:
+        reasons.append("El checkpoint no preserva eventos dinámicos pendientes del planificador (PENDING_ARRIVAL / PRICE_WATCH)")
+    if ck_ver != ENGINE_VERSION:
+        reasons.append(f"Versión de motor distinta: checkpoint V{ck_ver} vs actual V{ENGINE_VERSION}")
+
+    row_cfg = row.get("config") or {}
+    if row_cfg and ck_cfg_hash:
+        expected_hash = hashlib.sha256(json.dumps(row_cfg, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        if ck_cfg_hash != expected_hash:
+            reasons.append("Hash de configuración de la corrida difiere del checkpoint")
+
+    db_audit: dict[str, Any] = {"db_exists": dp.exists()}
+    if dp.exists():
+        ro_db = Database(dp, read_only=True)
+        try:
+            pos_cnt = int((ro_db.query_one("SELECT COUNT(*) AS n FROM positions") or {}).get("n") or 0)
+            ord_cnt = int((ro_db.query_one("SELECT COUNT(*) AS n FROM orders") or {}).get("n") or 0)
+            placed_cnt = int((ro_db.query_one("SELECT COUNT(*) AS n FROM orders WHERE order_kind='LIMIT' AND state='PLACED'") or {}).get("n") or 0)
+            open_cnt = int((ro_db.query_one("SELECT COUNT(*) AS n FROM positions WHERE status='OPEN'") or {}).get("n") or 0)
+            def _ts_any(val: Any) -> int:
+                if val is None or val == "":
+                    return 0
+                try:
+                    return int(float(val))
+                except Exception:
+                    try:
+                        return int(datetime.fromisoformat(str(val)).timestamp())
+                    except Exception:
+                        return 0
+
+            max_pos_open = int((ro_db.query_one("SELECT MAX(open_time_utc) AS m FROM positions") or {}).get("m") or 0)
+            max_pos_close = int((ro_db.query_one("SELECT MAX(close_time_utc) AS m FROM positions") or {}).get("m") or 0)
+            max_sig_ts = max((_ts_any(r.get("ts_utc")) for r in ro_db.query_all("SELECT ts_utc FROM signals")), default=0)
+            post_pos = int((ro_db.query_one("SELECT COUNT(*) AS n FROM positions WHERE open_time_utc > ? OR close_time_utc > ?", (ck_ts, ck_ts)) or {}).get("n") or 0)
+            post_sig = sum(1 for r in ro_db.query_all("SELECT ts_utc FROM signals") if _ts_any(r.get("ts_utc")) > ck_ts + 1e-6)
+            ck_limit_cnt = len(vb_s.get("limit_orders") or [])
+            ck_open_cnt = len(vb_s.get("positions") or [])
+            db_audit = {
+                "db_exists": True,
+                "positions_count": pos_cnt,
+                "orders_count": ord_cnt,
+                "db_open_positions": open_cnt,
+                "db_placed_limits": placed_cnt,
+                "vbroker_open_positions": ck_open_cnt,
+                "vbroker_placed_limits": ck_limit_cnt,
+                "max_pos_open_utc": max_pos_open,
+                "max_pos_close_utc": max_pos_close,
+                "max_signal_ts_utc": max_sig_ts,
+                "post_checkpoint_positions": post_pos,
+                "post_checkpoint_signals": post_sig,
+            }
+            if post_pos > 0 or post_sig > 0:
+                reasons.append(f"run.sqlite3 contiene registros posteriores al checkpoint (posiciones={post_pos}, señales={post_sig} > {int(ck_ts)})")
+            if open_cnt != ck_open_cnt or placed_cnt != ck_limit_cnt:
+                reasons.append(f"Desfase entre run.sqlite3 y checkpoint vbroker (pos DB={open_cnt} vs VB={ck_open_cnt}; limits DB={placed_cnt} vs VB={ck_limit_cnt})")
+        finally:
+            pass
+
+    return {
+        "run_id": run_id,
+        "status": status,
+        "recoverable": len(reasons) == 0,
+        "requires_restart": len(reasons) > 0,
+        "reasons": reasons,
+        "checkpoint_meta": {
+            "format": ck_fmt,
+            "engine_version": ck_ver,
+            "next_idx": ck_idx,
+            "last_t_utc": ck_ts,
+            "last_t_arg": datetime.fromtimestamp(ck_ts, tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART") if ck_ts > 0 else "",
+            "vbroker_balance": float(vb_s.get("balance") or 0.0),
+            "vbroker_deals_count": len(vb_s.get("deals") or []),
+            "smc_active_setups": len(eng_s.get("smc_active_setups") or {}),
+            "has_db_backup": has_db_bkp,
+            "has_planner_state": has_planner,
+        },
+        "db_audit": db_audit,
+    }
+
+
+def get_run_error_diagnostic(store: BacktestStore, run_id: str) -> dict[str, Any] | None:
+    """Retorna el diagnóstico forense completo de una corrida (actual o histórica fallida)."""
+    row = store.get_run(run_id)
+    if row is None:
+        return None
+    run_dir = store.root / run_id
+    diag_path = run_dir / "error_diagnostic.json"
+    _, dp = _resolve_run_files(store, row)
+
+    diag: dict[str, Any] = {}
+    if diag_path.exists():
+        try:
+            diag = json.loads(diag_path.read_text(encoding="utf-8"))
+        except Exception:
+            diag = {}
+    if not diag and isinstance(row.get("error_diagnostics"), dict) and row["error_diagnostics"]:
+        diag = dict(row["error_diagnostics"])
+
+    finished_utc = str(row.get("finished_utc") or row.get("updated_utc") or "")
+    failed_arg = ""
+    if finished_utc:
+        try:
+            failed_arg = datetime.fromisoformat(finished_utc).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S ART")
+        except Exception:
+            failed_arg = ""
+
+    rec_audit = audit_run_recovery(store, run_id)
+
+    if not diag:
+        # Construir diagnóstico retrospectivo de solo lectura para corridas históricas fallidas (ej. V1.3.1)
+        db_pos: list[dict[str, Any]] = []
+        db_ord: list[dict[str, Any]] = []
+        if dp.exists():
+            ro_db = Database(dp, read_only=True)
+            db_pos = ro_db.query_all("SELECT position_id, modality, symbol, direction, volume, entry_price, sl_current, tp_current, open_time_utc, close_time_utc, net_pnl, status FROM positions ORDER BY rowid DESC LIMIT 25")
+            db_ord = ro_db.query_all("SELECT order_ticket, order_kind, modality, symbol, direction, requested_price, sl_price, tp_price, state, created_utc, updated_utc FROM orders ORDER BY rowid DESC LIMIT 25")
+        diag = {
+            "run_id": run_id,
+            "engine_version": row.get("engine_version") or "1.0.0",
+            "error_message": str(row.get("error_message") or ""),
+            "traceback": str(row.get("error_traceback") or "No registrado en versión previa a V1.3.2 (diagnóstico reconstruido desde run.sqlite3 y checkpoint.pkl)."),
+            "failed_at_utc": finished_utc,
+            "failed_at_arg": failed_arg,
+            "processed_events": int(row.get("processed_events") or 0),
+            "total_events": int(row.get("total_events") or 0),
+            "last_event": {
+                "ts_utc": float(row.get("current_utc") or 0),
+                "ts_arg": str(row.get("current_arg") or ""),
+                "kinds": [],
+                "note": "Progreso registrado en último sondeo antes de V1.3.2",
+            },
+            "pending_events": {"remaining_approx": max(0, int(row.get("total_events") or 0) - int(row.get("processed_events") or 0)), "next_events": []},
+            "clock_and_broker": {
+                "virtual_clock_utc": float(row.get("current_utc") or 0),
+                "checkpoint_meta": rec_audit.get("checkpoint_meta"),
+            },
+            "positions_and_orders": {
+                "db_positions_recent": db_pos,
+                "db_orders_recent": db_ord,
+            },
+            "performance_breakdown": row.get("perf_stats") or {},
+        }
+
+    diag.setdefault("run_id", run_id)
+    diag.setdefault("error_message", str(row.get("error_message") or ""))
+    diag["recovery_audit"] = rec_audit
+    diag["run_meta"] = {
+        "status": row.get("status"),
+        "phase": row.get("phase"),
+        "progress_pct": row.get("progress_pct"),
+        "processed_events": row.get("processed_events"),
+        "total_events": row.get("total_events"),
+        "elapsed_seconds": row.get("elapsed_seconds"),
+        "events_per_second": row.get("events_per_second"),
+        "engine_version": row.get("engine_version"),
+    }
+    return diag
 
 
 def load_backtest_report(store: BacktestStore, run_id: str) -> dict[str, Any]:

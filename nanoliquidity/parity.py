@@ -13,7 +13,7 @@ from typing import Any
 
 from .clock import VirtualClock
 from .models import Bar, ENGINE_VERSION, QuoteTick
-from .time_utils import TZ_NY, UTC, broker_operational_day, resolve_orb_effective_end_utc
+from .time_utils import TZ_ARG, TZ_NY, UTC, broker_operational_day, resolve_orb_effective_end_utc, us_known_early_close_ny
 from .virtual_broker import VirtualBrokerConfig, VirtualBrokerGateway
 
 
@@ -28,6 +28,7 @@ EVENT_CAUSAL_PRIORITY: dict[str, int] = {
     "DAY_ROLLOVER": 25,
     "NY_ROLLOVER": 25,
     "WEEKLY_CLOSE": 30,
+    "SMC_WINDOW_END": 32,
     "BAR_CLOSE_H4": 38,
     "BAR_CLOSE_H1": 40,
     "BAR_CLOSE_M15": 42,
@@ -88,10 +89,19 @@ class ChronologicalEventPlanner:
         end_utc: int,
         orb_end_ny: str = "16:00",
         calendar_holidays: set[Any] | None = None,
+        smc_end_ny: str = "16:00",
+        weekly_close_cfg: dict[str, Any] | None = None,
     ) -> None:
-        """Registra transiciones de rollover 17:00 NY y apertura/cierre ORB NY (hasta 16:00 o cierre anticipado)."""
+        """Registra transiciones de rollover 17:00 NY, apertura/cierre ORB, ventana SMC y cierres semanales/anticipados."""
+        from datetime import time as dt_time
+
         cur_d = datetime.fromtimestamp(warmup_start_utc, tz=UTC).astimezone(TZ_NY).date() - timedelta(days=1)
         end_d = datetime.fromtimestamp(end_utc, tz=UTC).astimezone(TZ_NY).date() + timedelta(days=1)
+        wc_cfg = weekly_close_cfg or {}
+        block_min = int(wc_cfg.get("block_entries_before_minutes", 15))
+        early_overrides = wc_cfg.get("early_closes") or {}
+        friday_closes = wc_cfg.get("default_friday_close_ny") or {"XAUUSD": "16:55", "NAS100": "16:55"}
+
         while cur_d <= end_d:
             if cur_d.weekday() < 5:
                 for hh, mm, kind in ((9, 30, "ORB_START"), (9, 45, "ORB_END"), (17, 0, "NY_ROLLOVER")):
@@ -101,6 +111,30 @@ class ChronologicalEventPlanner:
                 is_hol, eff_end_u, _ = resolve_orb_effective_end_utc(cur_d, orb_end_ny, "NAS100", calendar_holidays=calendar_holidays)
                 if not is_hol and warmup_start_utc <= eff_end_u <= end_utc:
                     self.push(float(eff_end_u), "ORB_CUTOFF")
+                is_hol_smc, smc_end_u, _ = resolve_orb_effective_end_utc(cur_d, smc_end_ny, "NAS100", calendar_holidays=calendar_holidays)
+                if not is_hol_smc and warmup_start_utc <= smc_end_u <= end_utc:
+                    self.push(float(smc_end_u), "SMC_WINDOW_END")
+
+                # Programar bordes exactos de bloqueo por cierre semanal o anticipado
+                d_iso = cur_d.isoformat()
+                close_times: set[str] = set()
+                if isinstance(early_overrides.get(d_iso), dict):
+                    close_times.update(str(v) for v in early_overrides[d_iso].values())
+                known_early = us_known_early_close_ny(cur_d)
+                if known_early:
+                    close_times.update(str(v) for v in known_early.values())
+                elif cur_d.weekday() == 4:
+                    close_times.update(str(v) for v in friday_closes.values())
+                for c_hhmm in close_times:
+                    try:
+                        ch, cm = (int(x) for x in c_hhmm.split(":"))
+                        c_dt = datetime.combine(cur_d, dt_time(ch, cm), tzinfo=TZ_NY).astimezone(UTC)
+                        b_dt = c_dt - timedelta(minutes=block_min)
+                        for pt in (b_dt.timestamp(), c_dt.timestamp()):
+                            if warmup_start_utc <= pt <= end_utc:
+                                self.push(float(pt), "WEEKLY_CLOSE")
+                    except Exception:
+                        pass
             cur_d += timedelta(days=1)
 
     def schedule_news_boundaries(self, cal_events: list[dict[str, Any]], start_utc: int, end_utc: int) -> None:
@@ -135,6 +169,36 @@ class ChronologicalEventPlanner:
                 kinds.append(k)
         kinds.sort(key=lambda x: EVENT_CAUSAL_PRIORITY.get(x, 99))
         return first_t, kinds
+
+    def peek_pending_events(self, limit: int = 12) -> list[dict[str, Any]]:
+        """Inspecciona los próximos eventos en cola cronológica sin extraerlos del heap."""
+        sample = heapq.nsmallest(max(1, limit), self._heap)
+        out: list[dict[str, Any]] = []
+        for t, prio, _seq, kind in sample:
+            out.append(
+                {
+                    "ts_utc": float(t),
+                    "ts_arg": datetime.fromtimestamp(float(t), tz=UTC).astimezone(TZ_ARG).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " ART",
+                    "kind": str(kind),
+                    "priority": int(prio),
+                }
+            )
+        return out
+
+    def export_state(self) -> dict[str, Any]:
+        """Serializa el estado actual de eventos pendientes para checkpoints reproducibles."""
+        return {
+            "heap": list(self._heap),
+            "seen": list(self._seen),
+            "seq": int(self._seq),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restaura cola de eventos y deduplicación desde un checkpoint consistente."""
+        self._heap = [tuple(x) for x in (state.get("heap") or [])]
+        heapq.heapify(self._heap)
+        self._seen = {(int(k[0]), str(k[1])) for k in (state.get("seen") or [])}
+        self._seq = int(state.get("seq") or 0)
 
     @property
     def remaining_approx(self) -> int:
