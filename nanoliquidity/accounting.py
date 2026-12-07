@@ -588,6 +588,10 @@ class AccountingService:
         if explicit_code:
             return "LEVEL_ALREADY_CONSUMED" if explicit_code == "ALREADY_CONSUMED" else explicit_code
         txt = (reason or "").lower()
+        if "modalidad" in txt and "deshabilitada" in txt:
+            return "MODALITY_DISABLED"
+        if "precio limit" in txt and "ya cruzado" in txt:
+            return "LIMIT_PRICE_ALREADY_CROSSED"
         if "mecha" in txt:
             return "REJECTION_WICK_TOO_SMALL"
         if "nivel venc" in txt or "expiró" in txt and "nivel" in txt:
@@ -718,28 +722,25 @@ class AccountingService:
         include_warmup = str(flt.get("include_warmup") or "").lower() in ("1", "true", "yes")
 
         def _date_ok_ts(ts_utc: int | None, iso_str: str | None) -> bool:
-            if active_start_utc is not None and not include_warmup and ts_utc is not None and ts_utc > 0 and ts_utc < active_start_utc:
-                return False
-            if not f_from and not f_to:
-                return True
-            d_arg = ""
+            # Parse ISO timestamps even with no explicit date filter; otherwise
+            # warmup signals, attempts and orders leak into active-period totals.
+            event_ts: float | None = None
             if ts_utc is not None and ts_utc > 0:
-                d_arg = datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(TZ_ARG).date().isoformat()
+                event_ts = float(ts_utc)
             elif iso_str:
                 try:
-                    dt_parsed = datetime.fromisoformat(str(iso_str))
-                    if active_start_utc is not None and not include_warmup and int(dt_parsed.timestamp()) < active_start_utc:
-                        return False
-                    d_arg = dt_parsed.astimezone(TZ_ARG).date().isoformat()
-                except Exception:
-                    return True
-            if not d_arg:
+                    parsed = datetime.fromisoformat(str(iso_str))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=UTC)
+                    event_ts = parsed.timestamp()
+                except (ValueError, TypeError):
+                    pass
+            if active_start_utc is not None and not include_warmup and event_ts is not None and event_ts < active_start_utc:
+                return False
+            if event_ts is None or (not f_from and not f_to):
                 return True
-            if f_from and d_arg < f_from:
-                return False
-            if f_to and d_arg > f_to:
-                return False
-            return True
+            d_arg = datetime.fromtimestamp(event_ts, tz=UTC).astimezone(TZ_ARG).date().isoformat()
+            return not ((f_from and d_arg < f_from) or (f_to and d_arg > f_to))
 
         levels = db.query_all("SELECT * FROM liquidity_levels")
         setups = db.query_all("SELECT * FROM setups")

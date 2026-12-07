@@ -64,9 +64,9 @@
       from_date: "",
       to_date: "",
       warmup_days: 14,
-      v1: true,
-      v2: true,
-      v3: true,
+      v1: false,
+      v2: false,
+      v3: false,
       smc_xau_rev: true,
       smc_xau_cont: true,
       smc_nas_rev: true,
@@ -75,12 +75,12 @@
       risk_per_trade_usd: 25,
       daily_budget_usd: 100,
       daily_target_usd: 100,
-      min_rr: 4.0,
+      min_rr: 2.0,
       latency_ms: 0,
       extra_slippage_ticks: 0,
       use_ticks_if_available: true,
       apply_news_filter: true,
-      note: "Corrida V1.3 Experimental (SMC/ICT + histórico V1.2)",
+      note: "Corrida SMC/ICT",
     },
     modal: null,
     loginError: "",
@@ -1056,7 +1056,7 @@
             <div class="nl-form-group"><label>Capital inicial (USD)</label><input id="bt-cap" type="number" step="100" class="nl-input" value="${f.initial_capital_usd}"/></div>
             <div class="nl-form-group"><label>Riesgo por operación (USD)</label><input id="bt-risk" type="number" step="1" class="nl-input" value="${f.risk_per_trade_usd}"/></div>
             <div class="nl-form-group"><label>Presupuesto diario (USD)</label><input id="bt-budget" type="number" step="1" class="nl-input" value="${f.daily_budget_usd}"/></div>
-            <div class="nl-form-group"><label>RR mínimo neto (SMC>=2 / V1.2>=4)</label><input id="bt-rr" type="number" step="0.5" min="2" class="nl-input" value="${f.min_rr}"/></div>
+            <div class="nl-form-group"><label>RR mínimo neto (SMC>=2 / V1.2>=4)</label><input id="bt-rr" type="number" step="0.5" min="${f.v1 || f.v2 || f.v3 ? 4 : 2}" required class="nl-input" value="${f.min_rr}"/></div>
             <div class="nl-form-group"><label>Latencia extra (ms)</label><input id="bt-lat" type="number" min="0" class="nl-input" value="${f.latency_ms}"/></div>
             <div class="nl-form-group"><label>Slippage adicional (ticks)</label><input id="bt-slip" type="number" min="0" class="nl-input" value="${f.extra_slippage_ticks}"/></div>
             <div class="nl-form-group"><label>Nota de auditoría</label><input id="bt-note" type="text" class="nl-input" value="${esc(f.note)}" placeholder="Ej: Corrida V1.3 SMC/ICT o V1.2"/></div>
@@ -1724,6 +1724,28 @@
           await fetchBacktestOverview();
         } catch (err) { toast(err.message, "error"); }
       });
+      // Keep the user's draft independent of automatic report refreshes and preset re-renders.
+      const btFormEl = document.getElementById("bt-launch-form");
+      const syncBtDraft = () => {
+        const f = state.btForm;
+        for (const [id, key] of Object.entries({
+          "bt-preset": "period_preset", "bt-from": "from_date", "bt-to": "to_date",
+          "bt-warmup": "warmup_days", "bt-cap": "initial_capital_usd",
+          "bt-risk": "risk_per_trade_usd", "bt-budget": "daily_budget_usd",
+          "bt-rr": "min_rr", "bt-lat": "latency_ms", "bt-slip": "extra_slippage_ticks",
+          "bt-note": "note", "bt-m-v1": "v1", "bt-m-v2": "v2", "bt-m-v3": "v3",
+          "bt-m-smc-xau-rev": "smc_xau_rev", "bt-m-smc-xau-cont": "smc_xau_cont",
+          "bt-m-smc-nas-rev": "smc_nas_rev", "bt-m-smc-nas-cont": "smc_nas_cont",
+          "bt-ticks": "use_ticks_if_available", "bt-news": "apply_news_filter",
+        })) {
+          const el = document.getElementById(id);
+          if (el) f[key] = el.type === "checkbox" ? el.checked : el.value;
+        }
+        const rr = document.getElementById("bt-rr");
+        if (rr) rr.min = f.v1 || f.v2 || f.v3 ? "4" : "2";
+      };
+      btFormEl?.addEventListener("input", syncBtDraft, true);
+      btFormEl?.addEventListener("change", syncBtDraft, true);
       document.getElementById("bt-preset")?.addEventListener("change", (e) => {
         state.btForm.period_preset = e.target.value;
         render();

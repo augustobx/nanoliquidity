@@ -1208,6 +1208,7 @@ class BacktestRunner:
                 engine.smc_engine.emitted_shared_keys = engine_ckpt["smc_emitted_shared_keys"]
                 engine.smc_engine.zones_by_sym = engine_ckpt["smc_zones_by_sym"]
                 engine.smc_engine.last_m5_time = engine_ckpt["smc_last_m5_time"]
+            engine._mixed_smc_levels = engine_ckpt.get("mixed_smc_levels", {"XAUUSD": {}, "NAS100": {}})
             engine._last_persisted_bar = engine_ckpt["last_persisted_bar"]
             engine._last_or_status_persisted = engine_ckpt["last_or_status_persisted"]
             engine._cycle_count = engine_ckpt["cycle_count"]
@@ -1524,6 +1525,7 @@ class BacktestRunner:
                 "smc_emitted_shared_keys": engine.smc_engine.emitted_shared_keys,
                 "smc_zones_by_sym": engine.smc_engine.zones_by_sym,
                 "smc_last_m5_time": engine.smc_engine.last_m5_time,
+                "mixed_smc_levels": engine._mixed_smc_levels,
                 "last_persisted_bar": engine._last_persisted_bar,
                 "last_or_status_persisted": engine._last_or_status_persisted,
                 "cycle_count": engine._cycle_count,

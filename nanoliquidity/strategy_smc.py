@@ -23,7 +23,7 @@ from datetime import date, datetime, time as dt_time
 from typing import Any
 
 from .clock import Clock, RealClock
-from .liquidity import evaluate_causal_sweep
+from .liquidity import advance_smc_liquidity_after_bar, evaluate_causal_sweep
 from .models import (
     Bar,
     ENGINE_VERSION,
@@ -393,7 +393,17 @@ class SMCStrategyEngine:
         rev_enabled = bool((self.cfg["modalities"].get(rev_mod) or {}).get("enabled", False))
         cont_enabled = bool((self.cfg["modalities"].get(cont_mod) or {}).get("enabled", False))
 
+        # At startup, establish liquidity state from already closed history
+        # before scanning the recent bars; these historical bars emit no setups.
+        if prev_last_m5 == 0 and new_m5_bars:
+            for historical_bar in closed_m5:
+                if historical_bar.open_time >= new_m5_bars[0].open_time:
+                    break
+                advance_smc_liquidity_after_bar(levels, historical_bar, tick_size)
+
         if len(closed_m5) < 6 or not new_m5_bars:
+            for recent_bar in new_m5_bars:
+                advance_smc_liquidity_after_bar(levels, recent_bar, tick_size)
             t_htf1 = time.perf_counter_ns()
             h4_ctx = analyze_smc_structure(closed_h4, "H4", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
             h1_ctx = analyze_smc_structure(closed_h1, "H1", now_utc, left=p_left, right=p_right, atr_period=atr_p, displacement_min_atr=disp_min)
@@ -567,15 +577,17 @@ class SMCStrategyEngine:
                     )
                     continue
 
-            # 2) Detectar NUEVOS setups solo si la ventana horaria del instrumento está habilitada
+            # 2) Detectar NUEVOS setups solo si la ventana horaria del instrumento está habilitada.
+            # El mercado consume liquidez también fuera de la ventana de entradas.
             if not win_ok:
+                advance_smc_liquidity_after_bar(levels, b5, tick_size)
                 continue
 
             # --- Modelo 1: SMC_REVERSAL_ICT2022 (Barrido liquidez externa en M5) ---
             if rev_enabled and prev_b5 is not None:
                 ext_levels = [
                     lv for lv in levels
-                    if lv.status == LevelStatus.AVAILABLE
+                    if lv.status in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED, LevelStatus.REACHED)
                     and getattr(lv, "liquidity_scope", "EXTERNAL") == "EXTERNAL"
                     and lv.level_id not in self.consumed_level_ids
                     and lv.available_from_utc <= b5.open_time
@@ -630,6 +642,11 @@ class SMCStrategyEngine:
                     )
                     self.active_setups[sid] = setup
                     break  # Máximo 1 barrido por barra M5 para evitar cascada simultánea
+
+            # Never let another scanner consume the current sweep before Reversal
+            # sees it. After evaluating it, spend all observed liquidity before
+            # selecting targets for any signal from this candle.
+            advance_smc_liquidity_after_bar(levels, b5, tick_size)
 
             # --- Modelo 2: SMC_CONTINUATION_BOS_OB_FVG (Contexto H1 + BOS M5 c/ desplazamiento + OB obligatorio) ---
             if cont_enabled and h1_ctx.bias in (StructureBias.BULLISH, StructureBias.BEARISH):
