@@ -32,23 +32,34 @@ def snap_volume_down(volume: float, volume_step: float) -> float:
     return float(q * step)
 
 
+PRIMARY_OBSTACLE_CATEGORIES = {"DAILY", "SESSION", "M15_EQUAL_LEVELS", "ORB_EXTREME"}
+
+
+def _is_valid_active_target(l: LiquidityLevel, now_utc: int) -> bool:
+    if l.status != LevelStatus.AVAILABLE or l.available_from_utc > now_utc:
+        return False
+    if l.expires_at_utc is not None and now_utc >= l.expires_at_utc:
+        return False
+    return True
+
+
 def select_nearest_liquidity_target(
     direction: Side,
     entry_price: float,
     levels: list[LiquidityLevel],
     now_utc: int,
 ) -> LiquidityLevel | None:
-    """Selecciona el nivel de liquidez principal MÁS CERCANO en la dirección de la operación.
+    """Selecciona el nivel de liquidez relevante MÁS CERCANO (DAILY/SESSION/M15_EQUAL_LEVELS) en la dirección.
 
-    Está prohibido ignorar un nivel intermedio más cercano para justificar artificialmente 4R.
+    No convierte cada pivote M15 individual en obstáculo infranqueable, pero nunca salta liquidez principal o Equal Highs/Lows.
     """
     if direction == Side.BUY:
         candidates = [
             l
             for l in levels
             if l.direction_side == "HIGH"
-            and l.status == LevelStatus.AVAILABLE
-            and l.available_from_utc <= now_utc
+            and l.category in PRIMARY_OBSTACLE_CATEGORIES
+            and _is_valid_active_target(l, now_utc)
             and l.price > entry_price
         ]
         return min(candidates, key=lambda l: l.price) if candidates else None
@@ -57,11 +68,31 @@ def select_nearest_liquidity_target(
         l
         for l in levels
         if l.direction_side == "LOW"
-        and l.status == LevelStatus.AVAILABLE
-        and l.available_from_utc <= now_utc
+        and l.category in PRIMARY_OBSTACLE_CATEGORIES
+        and _is_valid_active_target(l, now_utc)
         and l.price < entry_price
     ]
     return max(candidates, key=lambda l: l.price) if candidates else None
+
+
+def collect_intermediate_m15_references(
+    direction: Side,
+    entry_price: float,
+    target_price: float,
+    levels: list[LiquidityLevel],
+    now_utc: int,
+) -> list[dict[str, Any]]:
+    """Registra pivotes M15 individuales entre entrada y objetivo como referencias estructurales informativas."""
+    refs: list[dict[str, Any]] = []
+    for l in levels:
+        if l.category != "M15_STRUCTURE" or not _is_valid_active_target(l, now_utc):
+            continue
+        if direction == Side.BUY and l.direction_side == "HIGH" and entry_price < l.price < target_price:
+            refs.append({"level_id": l.level_id, "level_type": l.level_type, "price": l.price, "category": l.category})
+        elif direction == Side.SELL and l.direction_side == "LOW" and target_price < l.price < entry_price:
+            refs.append({"level_id": l.level_id, "level_type": l.level_type, "price": l.price, "category": l.category})
+    refs.sort(key=lambda r: float(r["price"]), reverse=(direction == Side.SELL))
+    return refs
 
 
 @dataclass
@@ -93,6 +124,7 @@ class TradePlan:
     swap_usd: float = 0.0
     sl_before_margin: float | None = None
     sl_audit: dict[str, Any] = field(default_factory=dict)
+    intermediate_structural_refs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _solve_fixed_rr_tp_price(
@@ -253,6 +285,7 @@ def evaluate_trade_plan(
     if target is None:
         return reject("Sin nivel objetivo de liquidez verificable en la dirección de la operación", RejectionCode.NO_VALID_TARGET)
 
+    interm_refs = collect_intermediate_m15_references(direction, entry_price, target.price, levels, now_utc)
     tp_margin = int(ex_cfg["tp_margin_ticks"]) * tick
     tp_cap_raw = (target.price - tp_margin) if is_buy else (target.price + tp_margin)
     liquidity_tp_cap = round(snap_price(tp_cap_raw, tick, up=not is_buy), spec.digits)
@@ -452,6 +485,7 @@ def evaluate_trade_plan(
         swap_usd=swap_est_usd,
         sl_before_margin=audit_dict.get("sl_before_margin"),
         sl_audit=audit_dict,
+        intermediate_structural_refs=interm_refs,
     )
 
 

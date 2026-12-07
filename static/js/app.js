@@ -1,4 +1,4 @@
-/* SPA Principal NanoLiquidity V1.1 — Visual NanoLabs Theme 2 */
+/* SPA Principal NanoLiquidity V1.2 — Visual NanoLabs Theme 2 */
 (function () {
   "use strict";
 
@@ -28,7 +28,7 @@
     wsConnected: false,
     ws: null,
     chartParams: { symbol: "XAUUSD", timeframe: "M5", modality: "GOLD_LIQUIDITY_TREND", trade_id: "" },
-    chartOverlays: { levels: true, sessions: true, orb: true, pivots: true, setups: true },
+    chartOverlays: { levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true },
     chartData: null,
     historyParams: { preset: "today", from: "", to: "", symbol: "", modality: "", direction: "", session_name: "", result_filter: "" },
     historyData: null,
@@ -43,8 +43,10 @@
     btSelectedRunId: "",
     btReport: null,
     btFunnel: null,
-    btFunnelFilter: { symbol: "", modality: "", direction: "", session: "", rejection_code: "" },
+    btFunnelFilter: { symbol: "", modality: "", direction: "", session: "", setup_type: "", rejection_code: "", include_warmup: false },
     btSetupInspect: null,
+    btSetupChart: null,
+    btSetupChartTf: "M1",
     btTradeChart: null,
     btTradeChartTf: "M5",
     btPollTimer: null,
@@ -66,7 +68,7 @@
       extra_slippage_ticks: 0,
       use_ticks_if_available: true,
       apply_news_filter: true,
-      note: "Corrida V1.1 TP fijo 4R · V1+V2+V3 alta fidelidad",
+      note: "Corrida V1.2 TP fijo 4R · V1+V2+V3 alta fidelidad",
     },
     modal: null,
     loginError: "",
@@ -258,7 +260,7 @@
         <div class="nl-login-brand-col">
           <div class="nl-login-area">
             <span class="nl-login-area-dot"></span>
-            <span>NanoLiquidity V1.1 · Trading Algorítmico Cuantitativo</span>
+            <span>NanoLiquidity V1.2 · Trading Algorítmico Cuantitativo</span>
           </div>
           <div id="nl-login-hero" class="nl-login-hero">
             <h1 class="nl-login-title">NanoLiquidity</h1>
@@ -283,7 +285,7 @@
                 </svg>
               </div>
               <div>
-                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.1"}</h2>
+                <h2>${isSetup ? "Configurar Acceso Local" : "NanoLiquidity V1.2"}</h2>
                 <p class="desc">${isSetup ? "Defina su usuario y contraseña de operador local para proteger el panel." : "Panel de Control Financiero y Auditoría · Tema Claro"}</p>
               </div>
             </div>
@@ -385,7 +387,7 @@
               </div>
             </div>
             <div class="bh-brand-text">
-              <span class="bh-brand-name">NanoLiquidity V1.1</span>
+              <span class="bh-brand-name">NanoLiquidity V1.2</span>
               <span class="bh-brand-sub">Pepperstone DEMO · XAUUSD &amp; NAS100</span>
             </div>
           </a>
@@ -591,10 +593,10 @@
                   ${
                     setup
                       ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle);font-size:12.5px;">
-                          <strong>Setup actual:</strong> <span class="mono">${esc(setup.setup_id)}</span> (${esc(setup.direction)})<br/>
-                          ${setup.swept_level ? "Nivel barrido: <strong>" + esc(setup.swept_level) + "</strong> · Extremo: <span class='mono'>" + setup.sweep_extreme + "</span><br/>" : ""}
+                          <strong>Setup actual:</strong> <span class="mono">${esc(setup.setup_id)}</span> (${esc(setup.direction)}) · ${chip(setup.setup_type === "LIQUIDITY_REJECTION" ? ("Rechazo" + (setup.wick_ratio != null ? " " + Math.round(Number(setup.wick_ratio) * 100) + "%" : "")) : (setup.setup_type || "BARRIDO"), "info")}<br/>
+                          ${setup.swept_level ? "Nivel origen: <strong>" + esc(setup.swept_level) + "</strong> · Extremo: <span class='mono'>" + setup.sweep_extreme + "</span><br/>" : ""}
                           ${setup.breakout_level ? "Nivel ruptura ORB: <span class='mono'>" + setup.breakout_level + "</span><br/>" : ""}
-                          ${setup.mss_level ? "Nivel MSS: <span class='mono'>" + setup.mss_level + "</span><br/>" : ""}
+                          ${setup.mss_level ? "Nivel confirmación M1: <span class='mono'>" + setup.mss_level + "</span><br/>" : ""}
                           ${setup.time_remaining_sec != null ? "Tiempo restante de etapa: <strong>" + fmtDur(setup.time_remaining_sec) + "</strong>" : ""}
                         </div>`
                       : ""
@@ -645,12 +647,15 @@
           </div>
         </div>
         <div class="nl-card" style="padding:14px 18px;">
-          <div class="nl-toolbar" style="margin-bottom:12px;">
+          <div class="nl-toolbar" style="margin-bottom:12px;flex-wrap:wrap;">
             <label><input type="checkbox" class="ch-ov" data-ov="levels" ${ov.levels ? "checked" : ""}/> PDH/PDL y Sesiones</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="m15Swings" ${ov.m15Swings ? "checked" : ""}/> Swings M15 (2+2)</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="eqZones" ${ov.eqZones ? "checked" : ""}/> Zonas EQH/EQL</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="consumedLevels" ${ov.consumedLevels ? "checked" : ""}/> Niveles consumidos/exp.</label>
             <label><input type="checkbox" class="ch-ov" data-ov="sessions" ${ov.sessions ? "checked" : ""}/> Rangos en formación</label>
             <label><input type="checkbox" class="ch-ov" data-ov="orb" ${ov.orb ? "checked" : ""}/> Opening Range NAS100</label>
             <label><input type="checkbox" class="ch-ov" data-ov="pivots" ${ov.pivots ? "checked" : ""}/> Pivotes 2+2</label>
-            <label><input type="checkbox" class="ch-ov" data-ov="setups" ${ov.setups ? "checked" : ""}/> Barridos / MSS / Rupturas</label>
+            <label><input type="checkbox" class="ch-ov" data-ov="setups" ${ov.setups ? "checked" : ""}/> Barridos / Rechazos / ORB</label>
           </div>
           ${cd && cd.market_status_message ? `<div class="bh-alert ${cd.market_closed ? "bh-alert--warning" : "bh-alert--info"}" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><span><strong>${cd.market_closed ? "Mercado cerrado" : "En tiempo real"} (${esc(cd.data_source || "MT5")}):</strong> ${esc(cd.market_status_message)}</span><span class="mono" style="font-size:12px;">Última vela: ${esc(cd.last_bar_arg || "—")} · ${(cd.bars || []).length} velas</span></div>` : ""}
           <div id="nl-main-chart" class="nl-chart-box"></div>
@@ -1071,17 +1076,21 @@
         ${rep && sum.run_id ? (() => {
           const engVer = String(rep.engine_version || sum.engine_version || "1.0.0");
           const excAudit = rep.excursion_audit || {};
+          const extBd = rep.extended_breakdowns || {};
           const funnel = state.btFunnel || rep.funnel || {};
           const uFunnel = funnel.unique_setups_funnel || {};
           const eFunnel = funnel.events_funnel || {};
+          const gFunnel = funnel.gold_funnel || {};
+          const nFunnel = funnel.nasdaq_funnel || {};
           const ff = state.btFunnelFilter || {};
+          const renderBdRows = (obj) => Object.entries(obj || {}).map(([k, v]) => `<tr><td><strong>${esc(k)}</strong></td><td class="mono">${v.closed_count}</td><td class="mono">${v.win_rate_pct != null ? v.win_rate_pct + "%" : "N/D"}</td><td class="mono">${v.profit_factor != null ? v.profit_factor : "N/D"}</td><td class="mono ${v.net_positions_usd >= 0 ? "num-pos" : "num-neg"}">${fmtUsd(v.net_positions_usd)}</td><td class="mono">${v.cumulative_r}R</td></tr>`).join("") || '<tr><td colspan="6">Sin operaciones en esta dimensión.</td></tr>';
           return `
           <div class="nl-card">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
               <div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <h3 style="margin:0;">Informe Detallado: ${esc(sum.run_id)}</h3>
-                  ${chip("Motor V" + engVer, engVer.startsWith("1.1") ? "info" : "neutral")}
+                  ${chip("Motor V" + engVer, engVer.startsWith("1.2") ? "brand" : engVer.startsWith("1.1") ? "info" : "neutral")}
                   ${sum.tp_method ? chip(sum.tp_method === "FIXED_4R" ? "TP Fijo 4R Neto" : sum.tp_method, "success") : ""}
                 </div>
                 <p style="font-size:13px;color:var(--text-subtle);margin-top:4px;">Período: ${esc(sum.start_arg)} → ${esc(sum.end_arg)} · Verificadas ticks: <strong>${sum.verified_trades}</strong> · No verificables: <strong>${sum.unverifiable_trades}</strong> · Discontinuidades: ${sum.discontinuity_count}</p>
@@ -1133,6 +1142,54 @@
               </div>
             </div>
 
+            <h4>Desglose Cuantitativo Extendido V1.2 (Dirección, Tipo Setup, Niveles, Sesión y Distancia SL)</h4>
+            <div class="nl-grid-2" style="margin-bottom:16px;">
+              <div>
+                <h5>Dirección (BUY vs SELL) y Tipo de Setup</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Segmento</th><th>Ops</th><th>WR</th><th>PF</th><th>Neto USD</th><th>R</th></tr></thead>
+                    <tbody>
+                      ${renderBdRows(extBd.by_direction)}
+                      ${renderBdRows(extBd.by_setup_type)}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h5>Sesión y Distancia de SL</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Segmento</th><th>Ops</th><th>WR</th><th>PF</th><th>Neto USD</th><th>R</th></tr></thead>
+                    <tbody>
+                      ${renderBdRows(extBd.by_session)}
+                      ${renderBdRows(extBd.by_sl_distance)}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div class="nl-grid-2" style="margin-bottom:16px;">
+              <div>
+                <h5>Por Tipo de Nivel de Liquidez</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Nivel Origen</th><th>Ops</th><th>WR</th><th>PF</th><th>Neto USD</th><th>R</th></tr></thead>
+                    <tbody>${renderBdRows(extBd.by_level_type)}</tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h5>Por Día de la Semana</h5>
+                <div class="overflow-x-auto custom-scrollbar">
+                  <table class="nl-table">
+                    <thead><tr><th>Día</th><th>Ops</th><th>WR</th><th>PF</th><th>Neto USD</th><th>R</th></tr></thead>
+                    <tbody>${renderBdRows(extBd.by_weekday)}</tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
             <h4>Operaciones Virtuales (${(rep.trades || []).length})</h4>
             <div class="overflow-x-auto custom-scrollbar" style="margin-bottom:16px;">
               <table class="nl-table min-w-1000">
@@ -1174,8 +1231,9 @@
                   <div class="nl-audit-item"><strong>MFE / MAE (${esc(tr.excursion_coverage || tr.excursion_quality || "—")})</strong><span class="mono">${fmtUsd(tr.mfe_usd)} (${Number(tr.mfe_r || 0).toFixed(2)}R) / ${fmtUsd(tr.mae_usd)} (${Number(tr.mae_r || 0).toFixed(2)}R)</span></div>
                   <div class="nl-audit-item"><strong>Hitos R alcanzados</strong><span class="mono">${esc(milestonesHit)}</span></div>
                   <div class="nl-audit-item"><strong>Nivel Liquidez</strong><span>${esc(aa.nivel_liquidez || "No disponible")}</span></div>
-                  <div class="nl-audit-item"><strong>Barrido / Recup.</strong><span>${esc(aa.barrido || "No disponible")} · ${esc(aa.recuperacion || "No disponible")}</span></div>
-                  <div class="nl-audit-item"><strong>Conf. M1 o ORB · Retesteo</strong><span>${esc(aa.mss_o_ruptura || "No disponible")} · ${esc(aa.retesteo || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>Tipo Setup</strong><span>${esc(aa.tipo_setup || "—")}</span></div>
+                  <div class="nl-audit-item"><strong>Barrido / Rechazo · Recup.</strong><span>${esc(aa.barrido || "No disponible")} · ${esc(aa.recuperacion || "No disponible")}</span></div>
+                  <div class="nl-audit-item"><strong>Conf. M1 o ORB · Regla SL</strong><span>${esc(aa.mss_o_ruptura || "No disponible")} · ${esc(aa.regla_sl || aa.retesteo || "No disponible")}</span></div>
                   <div class="nl-audit-item"><strong>Gatillo M1</strong><span>${esc(aa.gatillo || "No disponible")}</span></div>
                 </div>
                 <div class="nl-narrative-box" style="margin-bottom:12px;">
@@ -1209,34 +1267,54 @@
               <select id="bt-f-sym" class="nl-select"><option value="">Símbolo (Todos)</option><option value="XAUUSD" ${ff.symbol === "XAUUSD" ? "selected" : ""}>XAUUSD</option><option value="NAS100" ${ff.symbol === "NAS100" ? "selected" : ""}>NAS100</option></select>
               <select id="bt-f-mod" class="nl-select"><option value="">Modalidad (Todas)</option><option value="GOLD_LIQUIDITY_TREND" ${ff.modality === "GOLD_LIQUIDITY_TREND" ? "selected" : ""}>V1 Gold Trend</option><option value="GOLD_LIQUIDITY_FREE" ${ff.modality === "GOLD_LIQUIDITY_FREE" ? "selected" : ""}>V2 Gold Free</option><option value="NASDAQ_OPENING_RANGE" ${ff.modality === "NASDAQ_OPENING_RANGE" ? "selected" : ""}>V3 NAS100 ORB</option></select>
               <select id="bt-f-dir" class="nl-select"><option value="">Dirección</option><option value="BUY" ${ff.direction === "BUY" ? "selected" : ""}>BUY</option><option value="SELL" ${ff.direction === "SELL" ? "selected" : ""}>SELL</option></select>
-              <input id="bt-f-rej" class="nl-input" style="max-width:210px;" placeholder="Código rechazo (ej. RR_BELOW_4)" value="${esc(ff.rejection_code || "")}"/>
+              <select id="bt-f-stype" class="nl-select"><option value="">Tipo Setup (Todos)</option><option value="LIQUIDITY_SWEEP" ${ff.setup_type === "LIQUIDITY_SWEEP" ? "selected" : ""}>Barrido M1</option><option value="LIQUIDITY_REJECTION" ${ff.setup_type === "LIQUIDITY_REJECTION" ? "selected" : ""}>Rechazo M1</option><option value="ORB_BREAKOUT" ${ff.setup_type === "ORB_BREAKOUT" ? "selected" : ""}>Ruptura ORB</option></select>
+              <input id="bt-f-rej" class="nl-input" style="max-width:200px;" placeholder="Código rechazo (ej. RR_BELOW_4)" value="${esc(ff.rejection_code || "")}"/>
+              <label style="font-size:12.5px;"><input type="checkbox" id="bt-f-warmup" ${ff.include_warmup ? "checked" : ""}/> Incluir calentamiento</label>
               <button id="bt-f-apply" class="bh-btn bh-btn-secondary bh-btn-small">Filtrar embudo</button>
             </div>
             <div class="nl-kpi-grid" style="margin-bottom:12px;">
-              <div class="nl-kpi"><div class="nl-kpi-label">Setups Únicos (Total / Ejec.)</div><div class="nl-kpi-value mono">${uFunnel.setups_total || 0} → ${uFunnel.setups_executed || 0}</div><div class="nl-kpi-sub">Barridos Oro: ${uFunnel.gold_sweeps_detected || 0} · Recup. M5: ${uFunnel.gold_reclaims_confirmed || 0} · ORB: ${uFunnel.orb_breakouts_detected || 0}</div></div>
-              <div class="nl-kpi"><div class="nl-kpi-label">Confirmaciones &amp; Señales</div><div class="nl-kpi-value mono">${uFunnel.structural_confirmations || 0} conf.</div><div class="nl-kpi-sub">Aprobadas: ${eFunnel.signals_accepted || 0} · Rechazadas: ${eFunnel.signals_rejected || 0} · Eventos: ${eFunnel.signals_total || 0}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Embudo Oro (V1 + V2)</div><div class="nl-kpi-value mono">${gFunnel.confirmations_m1 || 0} conf. → ${gFunnel.trades_closed || 0} ops</div><div class="nl-kpi-sub">Niveles: ${gFunnel.levels_available || 0} · Barridos: ${gFunnel.sweeps_detected || 0} · Rechazos: ${gFunnel.rejections_detected || 0} · TP/SL: ${gFunnel.tp || 0}/${gFunnel.sl || 0}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Embudo NASDAQ ORB (V3)</div><div class="nl-kpi-value mono">${nFunnel.orb_breakouts || 0} rupt. → ${nFunnel.trades_closed || 0} ops</div><div class="nl-kpi-sub">OR Válidos: ${nFunnel.valid_or_days || 0} · Retests: ${nFunnel.retests_detected || 0} · Conf.: ${nFunnel.confirmations || 0} · TP/SL: ${nFunnel.tp || 0}/${nFunnel.sl || 0}</div></div>
+              <div class="nl-kpi"><div class="nl-kpi-label">Setups Únicos &amp; Señales</div><div class="nl-kpi-value mono">${uFunnel.setups_total || 0} → ${uFunnel.setups_executed || 0} ejec.</div><div class="nl-kpi-sub">Aprobadas: ${eFunnel.signals_accepted || 0} · Rechazadas: ${eFunnel.signals_rejected || 0} · Calentamiento: ${funnel.warmup_excluded ? "Excluido" : "Incluido"}</div></div>
               <div class="nl-kpi"><div class="nl-kpi-label">Órdenes y Operaciones</div><div class="nl-kpi-value mono">${eFunnel.orders_filled || 0} / ${eFunnel.orders_attempted || 0}</div><div class="nl-kpi-sub">Cerradas: ${eFunnel.positions_closed || 0} · Ganadoras: ${eFunnel.positions_won || 0}</div></div>
             </div>
-            <div class="nl-grid-2" style="margin-bottom:16px;">
-              <div>
-                <h5>Distribución por Código de Rechazo</h5>
-                <div class="overflow-x-auto custom-scrollbar">
-                  <table class="nl-table">
-                    <thead><tr><th>Código</th><th>Total</th><th>Setups</th><th>Señales</th><th>Ejec.</th></tr></thead>
-                    <tbody>${(funnel.rejection_breakdown || []).map((rb) => `<tr><td class="mono"><strong>${esc(rb.rejection_code)}</strong></td><td class="mono">${rb.total}</td><td class="mono">${rb.setups}</td><td class="mono">${rb.signals}</td><td class="mono">${rb.execution}</td></tr>`).join("") || '<tr><td colspan="5">Sin rechazos registrados para este filtro.</td></tr>'}</tbody>
-                  </table>
-                </div>
-              </div>
-              <div>
-                <h5>Setups Recientes Auditables</h5>
-                <div class="overflow-x-auto custom-scrollbar">
-                  <table class="nl-table">
-                    <thead><tr><th>Setup</th><th>Símbolo</th><th>Estado</th><th>Motivo / Código</th><th></th></tr></thead>
-                    <tbody>${(funnel.recent_setups || []).slice(0, 15).map((rs) => `<tr><td class="mono">${esc(rs.setup_id.slice(0, 22))}</td><td>${esc(rs.symbol)} (${esc(rs.direction || "-")})</td><td>${chip(rs.state, rs.state === "SETUP_INVALIDATED" || rs.state === "SETUP_EXPIRED" ? "warning" : "info")}</td><td class="mono">${esc(rs.rejection_code || rs.source_level_type || "—")}</td><td><button class="bh-btn bh-btn-secondary bh-btn-small bt-inspect-setup" data-sid="${esc(rs.setup_id)}">Inspeccionar</button></td></tr>`).join("") || '<tr><td colspan="5">Sin setups en este filtro.</td></tr>'}</tbody>
-                  </table>
-                </div>
+            <div style="margin-bottom:16px;">
+              <h5>Distribución por Código de Rechazo</h5>
+              <div class="overflow-x-auto custom-scrollbar">
+                <table class="nl-table">
+                  <thead><tr><th>Código</th><th>Total</th><th>Setups</th><th>Señales</th><th>Ejec.</th></tr></thead>
+                  <tbody>${(funnel.rejection_breakdown || []).map((rb) => `<tr><td class="mono"><strong>${esc(rb.rejection_code)}</strong></td><td class="mono">${rb.total}</td><td class="mono">${rb.setups}</td><td class="mono">${rb.signals}</td><td class="mono">${rb.execution}</td></tr>`).join("") || '<tr><td colspan="5">Sin rechazos registrados para este filtro.</td></tr>'}</tbody>
+                </table>
               </div>
             </div>
+            <div style="margin-bottom:16px;">
+              <h5>Setups Recientes Auditables</h5>
+              <div class="overflow-x-auto custom-scrollbar">
+                <table class="nl-table">
+                  <thead><tr><th>Setup</th><th>Símbolo / Tipo</th><th>Estado</th><th>Motivo / Código</th><th>Auditoría</th></tr></thead>
+                  <tbody>${(funnel.recent_setups || []).slice(0, 18).map((rs) => `<tr><td class="mono">${esc(rs.setup_id.slice(0, 24))}</td><td>${esc(rs.symbol)} (${esc(rs.direction || "-")}) <small>${esc(rs.setup_type || rs.engine_type || "")}</small></td><td>${chip(rs.state, rs.state === "SETUP_INVALIDATED" || rs.state === "SETUP_EXPIRED" ? "warning" : "info")}</td><td class="mono">${esc(rs.rejection_code || rs.source_level_type || "—")}</td><td><div style="display:flex;gap:6px;flex-wrap:wrap;"><button class="bh-btn bh-btn-secondary bh-btn-small bt-inspect-setup" data-sid="${esc(rs.setup_id)}">Inspeccionar</button><button class="bh-btn bh-btn-primary bh-btn-small bt-open-setup-chart" data-sid="${esc(rs.setup_id)}">Ver gráfico</button></div></td></tr>`).join("") || '<tr><td colspan="5">Sin setups en este filtro.</td></tr>'}</tbody>
+                </table>
+              </div>
+            </div>
+            ${state.btSetupChart ? (() => {
+              const sc = state.btSetupChart;
+              const ss = sc.selected_setup || {};
+              return `<div class="nl-card" id="bt-setup-chart-card" style="margin-bottom:16px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+                  <div>
+                    <h4 style="margin:0;">Reconstrucción Visual de Setup — ${esc(ss.setup_id)} (${esc(sc.symbol)} ${esc(state.btSetupChartTf)}) · ${chip(ss.state || "—", ss.state === "SETUP_EXECUTED" ? "success" : "warning")}</h4>
+                    <div style="font-size:12.5px;color:var(--text-subtle);">Nivel: ${esc(ss.source_level_type || "—")} (${esc(ss.source_level_price ?? "—")}) · Código: <span class="mono">${esc(ss.rejection_code || "Ninguno")}</span> · ${esc(ss.reason || ss.rejection_reason || "Sin motivo de rechazo")}</div>
+                  </div>
+                  <div class="nl-toolbar">
+                    <select id="bt-setup-chart-tf" class="nl-select">
+                      ${["M1", "M5", "M15"].map((tf) => `<option value="${tf}" ${state.btSetupChartTf === tf ? "selected" : ""}>${tf}</option>`).join("")}
+                    </select>
+                    <button id="bt-close-setup-chart" class="bh-btn bh-btn-secondary bh-btn-small">Cerrar gráfico</button>
+                  </div>
+                </div>
+                <div id="bt-setup-chart" class="nl-chart-box"></div>
+              </div>`;
+            })() : ""}
             ${state.btSetupInspect ? (() => {
               const sd = state.btSetupInspect;
               const st = sd.setup || {};
@@ -1636,7 +1714,9 @@
           modality: document.getElementById("bt-f-mod")?.value || "",
           direction: document.getElementById("bt-f-dir")?.value || "",
           session: "",
+          setup_type: document.getElementById("bt-f-stype")?.value || "",
           rejection_code: document.getElementById("bt-f-rej")?.value || "",
+          include_warmup: Boolean(document.getElementById("bt-f-warmup")?.checked),
         };
         const qs = new URLSearchParams(state.btFunnelFilter).toString();
         try {
@@ -1654,6 +1734,34 @@
           if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
         } catch (err) { toast(err.message, "error"); }
       }));
+      document.querySelectorAll(".bt-open-setup-chart").forEach((b) => b.addEventListener("click", async () => {
+        const sid = b.getAttribute("data-sid");
+        if (!sid || !state.btSelectedRunId) return;
+        try {
+          state.btSetupChart = await api("/api/backtest/runs/" + encodeURIComponent(state.btSelectedRunId) + "/setups/" + encodeURIComponent(sid) + "/chart?timeframe=" + encodeURIComponent(state.btSetupChartTf || "M1"));
+          const slot = document.getElementById("nl-screen-root");
+          if (slot && state.screen === "backtest") {
+            slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts();
+            document.getElementById("bt-setup-chart-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        } catch (err) { toast(err.message, "error"); }
+      }));
+      document.getElementById("bt-setup-chart-tf")?.addEventListener("change", async (e) => {
+        state.btSetupChartTf = e.target.value;
+        const sid = state.btSetupChart?.setup_id;
+        if (sid && state.btSelectedRunId) {
+          try {
+            state.btSetupChart = await api("/api/backtest/runs/" + encodeURIComponent(state.btSelectedRunId) + "/setups/" + encodeURIComponent(sid) + "/chart?timeframe=" + encodeURIComponent(state.btSetupChartTf));
+            const slot = document.getElementById("nl-screen-root");
+            if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
+          } catch (err) { toast(err.message, "error"); }
+        }
+      });
+      document.getElementById("bt-close-setup-chart")?.addEventListener("click", () => {
+        state.btSetupChart = null;
+        const slot = document.getElementById("nl-screen-root");
+        if (slot && state.screen === "backtest") { slot.innerHTML = renderBacktesting(); bindScreenHandlers(); mountBacktestCharts(); }
+      });
       document.getElementById("bt-close-setup-inspect")?.addEventListener("click", () => {
         state.btSetupInspect = null;
         const slot = document.getElementById("nl-screen-root");
@@ -1711,7 +1819,10 @@
       window.renderDrawdownCurve("bt-dd-curve", state.btReport.drawdown_curve);
     }
     if (state.btTradeChart && window.renderFinancialChart) {
-      window.renderFinancialChart("bt-trade-chart", state.btTradeChart, { levels: true, sessions: true, orb: true, pivots: true, setups: true });
+      window.renderFinancialChart("bt-trade-chart", state.btTradeChart, { levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true });
+    }
+    if (state.btSetupChart && window.renderFinancialChart) {
+      window.renderFinancialChart("bt-setup-chart", state.btSetupChart, { levels: true, m15Swings: true, eqZones: true, consumedLevels: true, sessions: true, orb: true, pivots: true, setups: true });
     }
   }
 
@@ -1742,6 +1853,7 @@
       state.btTradeChart = null;
       state.btFunnel = null;
       state.btSetupInspect = null;
+      state.btSetupChart = null;
       state.btReport = await api("/api/backtest/runs/" + encodeURIComponent(runId));
       const slot = document.getElementById("nl-screen-root");
       if (slot && state.screen === "backtest") {

@@ -231,9 +231,10 @@ def test_nasdaq_orb_v11_full_retest_structural_sl_audit_and_level_lifecycle(temp
     assert len(sigs) == 1
     sig = sigs[0]
     assert sig.retest_extreme == 21028.0
-    # Pivote M5 2+2 = 21005.0 es más conservador que retest_extreme=21028.0 -> usado como sl_before_margin!
-    assert sig.structural_pivot_used == 21005.0
-    assert sig.sl_before_margin == 21005.0
+    # V1.2: pivote M5 21005.0 previo al breakout es excluido obligatoriamente (PRE_BREAKOUT_REJECTED)
+    assert sig.structural_pivot_used is None
+    assert sig.sl_before_margin == 21028.0
+    assert any(c["price"] == 21005.0 and c["reason"] == "PRE_BREAKOUT_REJECTED" for c in sig.sl_audit["candidate_pivots_evaluated"])
     assert sig.sl_audit["sl_distance_pts"] == pytest.approx(21035.0 - sig.sl_price, abs=1e-4)
 
 
@@ -255,7 +256,17 @@ def test_funnel_excursion_audit_versioning_and_visual_audit_zip(temp_env):
             """
         )
         conn.execute(
-            "INSERT INTO signals VALUES('s_old', '2026-12-01T14:55:00Z', 'setup_old', 'NASDAQ_OPENING_RANGE', 'NAS100', 'BUY', 0, 'RR neto insuficiente (3.10R < 4.00R)', 0, 'k1', 25000, 24970, 25100, 3.1, 25.0, 'NY', '{}', '', 'FIXED_4R', NULL, '1.0.0')"
+            """
+            INSERT INTO signals(
+                signal_id, ts_utc, setup_id, modality, symbol, direction, accepted, decision_reason,
+                rejected_only_by_h1, shared_key, entry_est, sl_price, tp_price, expected_rr, risk_usd,
+                session_name, payload_json, tp_method, available_liquidity_rr, engine_version
+            ) VALUES(
+                's_old', '2026-12-01T14:55:00Z', 'setup_old', 'NASDAQ_OPENING_RANGE', 'NAS100', 'BUY', 0,
+                'RR neto insuficiente (3.10R < 4.00R)', 0, 'k1', 25000, 24970, 25100, 3.1, 25.0,
+                'NY', '{}', 'FIXED_4R', NULL, '1.0.0'
+            )
+            """
         )
     legacy_report = {
         "summary": {"run_id": "bt_legacy_v10", "closed_count": 1, "net_usd": -25.0},
@@ -289,7 +300,7 @@ def test_funnel_excursion_audit_versioning_and_visual_audit_zip(temp_env):
     assert login.status_code == 200
 
     ov = client.get("/api/overview").json()
-    assert ov["engine_version"] == ENGINE_VERSION == "1.1.0"
+    assert ov["engine_version"] == ENGINE_VERSION == "1.2.0"
 
     runs = client.get("/api/backtest/runs").json()["runs"]
     assert any(r["run_id"] == "bt_legacy_v10" and r["engine_version"] == "1.0.0" for r in runs)

@@ -26,6 +26,7 @@ from .backtest import (
     BacktestStore,
     _resolve_run_files,
     export_backtest_data,
+    get_backtest_setup_chart,
     get_backtest_trade_chart,
     load_backtest_report,
 )
@@ -582,6 +583,26 @@ def create_app(
             )
 
         # Solo lectura: si la DB viva aún no tiene niveles calculados por el motor pero hay >= 40 barras M5, calcularlos visualmente desde liquidity.py
+        m15_bars_raw: list[Any] = []
+        if not levels or timeframe == "M15" or not pivots:
+            from .models import Bar as _Bar15
+
+            if data_source == "HISTORIAL_PARQUET" or market_closed:
+                m15_df = warehouse.load_bars_df(symbol, "M15").tail(320)
+                m15_bars_raw = [
+                    _Bar15(symbol, "M15", int(r15.open_time), int(r15.close_time), float(r15.open), float(r15.high), float(r15.low), float(r15.close), int(getattr(r15, "tick_volume", 0)), int(getattr(r15, "spread", 0)))
+                    for r15 in m15_df.itertuples(index=False)
+                ]
+            else:
+                try:
+                    m15_bars_raw = _with_mt5(lambda gw: gw.get_bars(symbol, broker_sym, "M15", 320)) or []
+                except HTTPException:
+                    m15_df = warehouse.load_bars_df(symbol, "M15").tail(320)
+                    m15_bars_raw = [
+                        _Bar15(symbol, "M15", int(r15.open_time), int(r15.close_time), float(r15.open), float(r15.high), float(r15.low), float(r15.close), int(getattr(r15, "tick_volume", 0)), int(getattr(r15, "spread", 0)))
+                        for r15 in m15_df.itertuples(index=False)
+                    ]
+
         if not levels and not sessions and len(m5_bars_raw) >= 40:
             ref_ts = int(m5_bars_raw[-1].close_time)
             comp_sess, comp_lvls = compute_sessions_and_liquidity(
@@ -591,6 +612,8 @@ def create_app(
                 tick_size_fallback,
                 int(c["strategy_liquidity"]["level_consolidate_ticks"]),
                 {},
+                m15_bars=m15_bars_raw or None,
+                cfg=c.get("strategy_liquidity") or {},
             )
             sessions = [
                 {
@@ -611,10 +634,16 @@ def create_app(
                     "level_id": lv.level_id,
                     "symbol": lv.symbol,
                     "level_type": lv.level_type,
+                    "category": lv.category,
                     "direction_side": lv.direction_side,
                     "price": lv.price,
+                    "zone_low": lv.zone_low,
+                    "zone_high": lv.zone_high,
                     "formed_at_utc": lv.formed_at_utc,
                     "available_from_utc": lv.available_from_utc,
+                    "confirmed_at_utc": lv.confirmed_at_utc,
+                    "expires_at_utc": lv.expires_at_utc,
+                    "constituent_pivots_json": json.dumps(lv.constituent_pivots or []),
                     "origin_session": lv.origin_session,
                     "operational_date": lv.operational_date,
                     "status": lv.status.value,
@@ -665,6 +694,26 @@ def create_app(
                 for pv in detect_pivots(p_bars, 2, 2, ref_p_ts)[-40:]
             ]
 
+        m15_pivots = db.query_all(
+            "SELECT * FROM pivots WHERE symbol = ? AND timeframe = 'M15' ORDER BY bar_open_time DESC LIMIT 30",
+            (symbol,),
+        )
+        if not m15_pivots and len(m15_bars_raw) >= 10:
+            ref_15_ts = m15_bars_raw[-1].close_time
+            m15_pivots = [
+                {
+                    "pivot_id": f"{symbol}:M15:{pv.bar_open_time}",
+                    "symbol": symbol,
+                    "timeframe": "M15",
+                    "kind": pv.kind,
+                    "price": pv.price,
+                    "bar_open_time": pv.bar_open_time,
+                    "bar_close_time": pv.bar_close_time,
+                    "confirmed_at_utc": pv.confirmed_at_utc,
+                }
+                for pv in detect_pivots(m15_bars_raw, 2, 2, ref_15_ts)[-30:]
+            ]
+
         setups = db.query_all(
             "SELECT * FROM setups WHERE symbol = ? ORDER BY created_utc DESC LIMIT 30",
             (symbol,),
@@ -701,6 +750,7 @@ def create_app(
             "levels": levels,
             "sessions": sessions,
             "pivots": pivots,
+            "m15_pivots": m15_pivots,
             "opening_ranges": ors,
             "setups": setups,
             "selected_setup": selected_setup,
@@ -754,7 +804,9 @@ def create_app(
         direction: str = Query(""),
         session: str = Query(""),
         liquidity_type: str = Query(""),
+        setup_type: str = Query(""),
         rejection_code: str = Query(""),
+        include_warmup: bool = Query(False),
         from_date: str = Query("", alias="from"),
         to_date: str = Query("", alias="to"),
         _sess: dict[str, Any] = Depends(require_auth),
@@ -768,7 +820,9 @@ def create_app(
                 "direction": direction,
                 "session": session,
                 "liquidity_type": liquidity_type,
+                "setup_type": setup_type,
                 "rejection_code": rejection_code,
+                "include_warmup": include_warmup,
                 "from_date": from_date,
                 "to_date": to_date,
             },
@@ -1118,7 +1172,9 @@ def create_app(
         direction: str = Query(""),
         session: str = Query(""),
         liquidity_type: str = Query(""),
+        setup_type: str = Query(""),
         rejection_code: str = Query(""),
+        include_warmup: bool = Query(False),
         from_date: str = Query("", alias="from"),
         to_date: str = Query("", alias="to"),
         _sess: dict[str, Any] = Depends(require_auth),
@@ -1131,16 +1187,21 @@ def create_app(
             raise HTTPException(status_code=404, detail="Base SQLite del backtest no encontrada")
         run_db = Database(dp, read_only=True)
         ver = str(row.get("engine_version") or "1.0.0")
+        cfg_obj = row.get("config") or {}
+        act_start = int(cfg_obj["start_utc"]) if cfg_obj.get("start_utc") else None
         return AccountingService.compute_funnel_report(
             run_db,
             engine_version=ver,
+            active_start_utc=act_start,
             filters={
                 "symbol": symbol,
                 "modality": modality,
                 "direction": direction,
                 "session": session,
                 "liquidity_type": liquidity_type,
+                "setup_type": setup_type,
                 "rejection_code": rejection_code,
+                "include_warmup": include_warmup,
                 "from_date": from_date,
                 "to_date": to_date,
             },
@@ -1175,6 +1236,20 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return get_backtest_trade_chart(warehouse, bt_store, run_id, position_id, timeframe)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/backtest/runs/{run_id}/setups/{setup_id}/chart")
+    def api_backtest_setup_chart(
+        run_id: str,
+        setup_id: str,
+        timeframe: str = Query("M1"),
+        _sess: dict[str, Any] = Depends(require_auth),
+    ) -> dict[str, Any]:
+        try:
+            return get_backtest_setup_chart(warehouse, bt_store, run_id, setup_id, timeframe)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:

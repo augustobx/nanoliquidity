@@ -106,9 +106,14 @@ def test_orb_incomplete_holiday_false_breakout_timeouts_and_after_11(temp_env):
     assert s4.state == SetupState.SETUP_EXPIRED
     assert s4.invalid_reason == "RETESTEO_FUERA_DE_TIEMPO"
 
-    # 5) Entrada después de las 11:00 NY bloqueada
+    # 5) Ventana V1.2 extendida hasta 16:00 NY: 11:05 NY permanece activa; después de 16:00 NY cierra
     after_11 = int(datetime(2026, 12, 4, 11, 5, tzinfo=TZ_NY).astimezone(UTC).timestamp())
-    b_late = make_bar("NAS100", "M5", after_11 - 300, 27095.0, 27120.0, 27094.0, 27118.0)
-    st5, sigs5, _ = eng4.process_closed_bars([b1, b_late], m1_ok, [], 0.1, after_11)
-    assert st5.status == "WINDOW_CLOSED"
-    assert sigs5 == []
+    b_midday = make_bar("NAS100", "M5", after_11 - 300, 27095.0, 27120.0, 27094.0, 27118.0)
+    st5, _, _ = eng4.process_closed_bars([b1, b_midday], m1_ok, [], 0.1, after_11)
+    assert st5.status == "COMPLETE"
+
+    after_16 = int(datetime(2026, 12, 4, 16, 5, tzinfo=TZ_NY).astimezone(UTC).timestamp())
+    b_late = make_bar("NAS100", "M5", after_16 - 300, 27095.0, 27120.0, 27094.0, 27118.0)
+    st6, sigs6, _ = eng4.process_closed_bars([b1, b_midday, b_late], m1_ok, [], 0.1, after_16)
+    assert st6.status == "WINDOW_CLOSED"
+    assert sigs6 == []

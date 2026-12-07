@@ -647,7 +647,9 @@ def compute_backtest_report(
     signals_accepted = int((db.query_one("SELECT COUNT(*) AS n FROM signals WHERE accepted=1") or {}).get("n") or 0)
     signals_h1_rejected = int((db.query_one("SELECT COUNT(*) AS n FROM signals WHERE rejected_only_by_h1=1") or {}).get("n") or 0)
     excursion_audit = AccountingService.compute_excursion_audit(enriched_trades)
-    funnel = AccountingService.compute_funnel_report(db, engine_version=ENGINE_VERSION)
+    funnel = AccountingService.compute_funnel_report(db, engine_version=ENGINE_VERSION, active_start_utc=cfg.start_utc)
+    all_setups = db.query_all("SELECT * FROM setups")
+    extended_breakdowns = AccountingService.compute_extended_breakdowns(enriched_trades, setups=all_setups)
     planned_rr_vals = [float(t.get("expected_rr") or t.get("fill_rr") or 0.0) for t in enriched_trades if (t.get("expected_rr") or t.get("fill_rr"))]
 
     eps = round(processed_events / elapsed_seconds, 1) if elapsed_seconds > 0 else 0.0
@@ -723,6 +725,7 @@ def compute_backtest_report(
         "code_manifest": code_manifest,
         "excursion_audit": excursion_audit,
         "funnel": funnel,
+        "extended_breakdowns": extended_breakdowns,
         "monthly_breakdown": monthly_breakdown,
         "daily_breakdown": daily_breakdown,
         "by_modality": by_modality,
@@ -985,8 +988,23 @@ class BacktestRunner:
             )
             raise RuntimeError("No hay suficientes velas históricas M1 en el rango solicitado")
 
+        cal_hol_dates: set[date] = set()
+        for ev in (cal_events or []):
+            t_low = str(ev.get("title") or "").lower()
+            if any(k in t_low for k in ("holiday", "early close", "thanksgiving", "labor day", "christmas", "good friday", "independence day", "memorial day", "juneteenth", "new year")):
+                ts_ev = int(ev.get("event_utc") or 0)
+                if ts_ev > 0:
+                    cal_hol_dates.add(datetime.fromtimestamp(ts_ev, tz=UTC).astimezone(TZ_NY).date())
+
         planner = ChronologicalEventPlanner(float(timeline[0]), float(cfg.end_utc), [float(x) for x in timeline])
-        planner.schedule_session_and_rollover_boundaries(warmup_start, cfg.end_utc)
+        planner.schedule_bar_closes(bars_by_sym_tf, warmup_start, cfg.end_utc)
+        base_orb_end = str(load_config(self.base_cfg_path).get("strategy_orb", {}).get("entry_end_ny", "16:00"))
+        planner.schedule_session_and_rollover_boundaries(
+            warmup_start,
+            cfg.end_utc,
+            orb_end_ny=base_orb_end,
+            calendar_holidays=cal_hol_dates,
+        )
         if cfg.apply_news_filter and cal_events:
             planner.schedule_news_boundaries(cal_events, warmup_start, cfg.end_utc)
 
@@ -1047,10 +1065,12 @@ class BacktestRunner:
             engine.gold_engine.active_setups = engine_ckpt["gold_active_setups"]
             engine.gold_engine.consumed_level_ids = engine_ckpt["gold_consumed_level_ids"]
             engine.gold_engine.emitted_shared_keys = engine_ckpt["gold_emitted_shared_keys"]
+            engine.gold_engine.last_m1_time = engine_ckpt.get("gold_last_m1_time", 0)
             engine.gold_engine.last_m5_time = engine_ckpt["gold_last_m5_time"]
             engine.orb_engine.ranges_by_date = engine_ckpt["orb_ranges_by_date"]
             engine.orb_engine.active_setups = engine_ckpt["orb_active_setups"]
             engine.orb_engine.consumed_breakout_bars = engine_ckpt["orb_consumed_breakout_bars"]
+            engine.orb_engine.rearm_ready = engine_ckpt.get("orb_rearm_ready", {})
             engine.orb_engine.last_m5_time = engine_ckpt["orb_last_m5_time"]
             engine._last_persisted_bar = engine_ckpt["last_persisted_bar"]
             engine._last_or_status_persisted = engine_ckpt["last_or_status_persisted"]
@@ -1239,10 +1259,12 @@ class BacktestRunner:
                 "gold_active_setups": engine.gold_engine.active_setups,
                 "gold_consumed_level_ids": engine.gold_engine.consumed_level_ids,
                 "gold_emitted_shared_keys": engine.gold_engine.emitted_shared_keys,
+                "gold_last_m1_time": engine.gold_engine.last_m1_time,
                 "gold_last_m5_time": engine.gold_engine.last_m5_time,
                 "orb_ranges_by_date": engine.orb_engine.ranges_by_date,
                 "orb_active_setups": engine.orb_engine.active_setups,
                 "orb_consumed_breakout_bars": engine.orb_engine.consumed_breakout_bars,
+                "orb_rearm_ready": engine.orb_engine.rearm_ready,
                 "orb_last_m5_time": engine.orb_engine.last_m5_time,
                 "last_persisted_bar": engine._last_persisted_bar,
                 "last_or_status_persisted": engine._last_or_status_persisted,
@@ -1287,9 +1309,12 @@ def load_backtest_report(store: BacktestStore, run_id: str) -> dict[str, Any]:
             rep["summary"].setdefault("engine_version", ver)
         if "excursion_audit" not in rep:
             rep["excursion_audit"] = AccountingService.compute_excursion_audit(rep.get("trades") or [])
-        if "funnel" not in rep and dp.exists():
+        if "extended_breakdowns" not in rep:
+            rep["extended_breakdowns"] = AccountingService.compute_extended_breakdowns(rep.get("trades") or [])
+        if ("funnel" not in rep or "gold_funnel" not in (rep.get("funnel") or {})) and dp.exists():
             run_db_ro = Database(dp, read_only=True)
-            rep["funnel"] = AccountingService.compute_funnel_report(run_db_ro, engine_version=ver)
+            s_utc = (rep.get("summary") or {}).get("start_utc") or (rep.get("config") or {}).get("start_utc")
+            rep["funnel"] = AccountingService.compute_funnel_report(run_db_ro, engine_version=ver, active_start_utc=int(s_utc) if s_utc else None)
         return rep
     # Si la corrida aún corre o fue pausada, devolver resumen parcial desde run.sqlite3 (solo lectura)
     run_db = Database(dp, read_only=True)
@@ -1422,15 +1447,31 @@ def get_backtest_trade_chart(
         "SELECT * FROM pivots WHERE symbol=? AND timeframe='M1' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
         (sym, open_utc),
     )
+    m15_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='M15' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
+        (sym, open_utc),
+    )
+    levels_enriched: list[dict[str, Any]] = []
+    for lv in levels:
+        d = dict(lv)
+        lp = float(d.get("price") or 0.0)
+        d["zone_low"] = float(d["zone_low"]) if d.get("zone_low") is not None else lp
+        d["zone_high"] = float(d["zone_high"]) if d.get("zone_high") is not None else lp
+        levels_enriched.append(d)
 
     # Transparencia de anotaciones: distinguir lo registrado vs No disponible sin fabricar nada
     is_orb = (selected_setup or {}).get("engine_type") == "MOTOR_B_ORB" or str(trade["modality"]) == ModalityId.NASDAQ_OPENING_RANGE.value
+    stype = str((selected_setup or {}).get("setup_type") or "")
+    wick_val = (selected_setup or {}).get("wick_ratio")
+    wick_txt = f" ({round(float(wick_val) * 100.0)}% mecha)" if wick_val is not None else ""
+    sl_piv_note = str((trade_enriched.get("sl_audit") or {}).get("rule") or "No disponible")
     annotation_audit = {
         "nivel_liquidez": (
             f"{selected_setup.get('source_level_type')} ({selected_setup.get('source_level_price')})"
             if selected_setup and selected_setup.get("source_level_price") is not None
             else "No disponible"
         ),
+        "tipo_setup": ("ORB Ruptura" if is_orb else (f"{stype}{wick_txt}" if stype else "LIQUIDITY_SWEEP")),
         "barrido": (
             "No aplica (ORB)"
             if is_orb
@@ -1464,6 +1505,7 @@ def get_backtest_trade_chart(
             if selected_setup and selected_setup.get("trigger_bar_time")
             else "No disponible"
         ),
+        "regla_sl": sl_piv_note,
     }
 
     return {
@@ -1473,10 +1515,11 @@ def get_backtest_trade_chart(
         "modality": str(trade["modality"]),
         "mt5_error": "" if bars_payload else f"Sin velas {timeframe} en Parquet para el rango de la operación",
         "bars": bars_payload,
-        "levels": levels,
+        "levels": levels_enriched,
         "sessions": sessions,
         "pivots": pivots,
         "m1_pivots": m1_pivots,
+        "m15_pivots": m15_pivots,
         "opening_ranges": ors,
         "engine_version": trade_enriched["engine_version"],
         "setups": setups,
@@ -1489,6 +1532,118 @@ def get_backtest_trade_chart(
         "next_position_id": next_pid,
         "trade_index": cur_idx + 1,
         "trade_total": len(all_ids),
+    }
+
+
+def get_backtest_setup_chart(
+    warehouse: HistoryWarehouse,
+    store: BacktestStore,
+    run_id: str,
+    setup_id: str,
+    timeframe: str = "M1",
+) -> dict[str, Any]:
+    """Reconstruye visualmente cualquier setup (ejecutado, invalidado o rechazado) sin lookahead."""
+    if timeframe not in ("M1", "M5", "M15", "H1"):
+        raise ValueError("Temporalidad no válida")
+    row = store.get_run(run_id)
+    if row is None:
+        raise FileNotFoundError("Corrida no encontrada")
+    _, dp = _resolve_run_files(store, row)
+    run_db = Database(dp, read_only=True)
+    setup = run_db.query_one("SELECT * FROM setups WHERE setup_id=?", (setup_id,))
+    if setup is None:
+        raise FileNotFoundError("Setup no encontrado")
+    setup_d = dict(setup)
+    transitions = run_db.query_all("SELECT * FROM setup_transitions WHERE setup_id=? ORDER BY id ASC", (setup_id,))
+    signal = run_db.query_one("SELECT * FROM signals WHERE setup_id=? ORDER BY rowid DESC LIMIT 1", (setup_id,))
+    trade = run_db.query_one("SELECT * FROM positions WHERE setup_id=? ORDER BY position_id DESC LIMIT 1", (setup_id,))
+
+    sym = str(setup_d["symbol"])
+    t_candidates = [
+        int(setup_d[k])
+        for k in ("sweep_bar_time", "reclaim_bar_time", "mss_bar_time", "retest_bar_time", "trigger_bar_time")
+        if setup_d.get(k) is not None and int(setup_d[k]) > 0
+    ]
+    if t_candidates:
+        t_start, t_end = min(t_candidates), max(t_candidates)
+    else:
+        t_start = t_end = int(datetime.fromisoformat(str(setup_d.get("created_utc") or utc_iso_now())).astimezone(UTC).timestamp())
+
+    if timeframe in ("H1", "M15"):
+        pre_s, post_s = 24 * 3600, 3 * 3600
+    elif timeframe == "M5":
+        pre_s, post_s = 8 * 3600, 2 * 3600
+    else:
+        pre_s, post_s = 5400, 2400
+
+    bars_df = warehouse.load_bars_df(sym, timeframe, t_start - pre_s, t_end + post_s)
+    bars_list = _df_to_bars(bars_df, sym, timeframe)
+    seen_t: set[int] = set()
+    bars_payload: list[dict[str, Any]] = []
+    for b in sorted(bars_list, key=lambda x: x.open_time):
+        ot = int(b.open_time)
+        if ot in seen_t:
+            continue
+        seen_t.add(ot)
+        bars_payload.append({"time": ot, "open": b.open, "high": b.high, "low": b.low, "close": b.close})
+
+    cutoff_utc = t_end + 60
+    levels_raw = run_db.query_all(
+        "SELECT * FROM liquidity_levels WHERE symbol=? AND available_from_utc <= ? ORDER BY available_from_utc DESC LIMIT 40",
+        (sym, cutoff_utc),
+    )
+    levels_enriched: list[dict[str, Any]] = []
+    for lv in levels_raw:
+        d = dict(lv)
+        lp = float(d.get("price") or 0.0)
+        d["zone_low"] = float(d["zone_low"]) if d.get("zone_low") is not None else lp
+        d["zone_high"] = float(d["zone_high"]) if d.get("zone_high") is not None else lp
+        levels_enriched.append(d)
+
+    sessions = run_db.query_all(
+        "SELECT * FROM sessions WHERE symbol=? AND start_utc <= ? ORDER BY start_utc DESC LIMIT 12",
+        (sym, cutoff_utc),
+    )
+    pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe=? AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 40",
+        (sym, timeframe, cutoff_utc),
+    )
+    m1_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='M1' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
+        (sym, cutoff_utc),
+    )
+    m15_pivots = run_db.query_all(
+        "SELECT * FROM pivots WHERE symbol=? AND timeframe='M15' AND confirmed_at_utc <= ? ORDER BY bar_open_time DESC LIMIT 30",
+        (sym, cutoff_utc),
+    )
+    ors = run_db.query_all(
+        "SELECT * FROM opening_ranges WHERE symbol=? AND start_utc <= ? ORDER BY start_utc DESC LIMIT 5",
+        (sym, cutoff_utc),
+    )
+    from .models import ENGINE_VERSION
+
+    return {
+        "run_id": run_id,
+        "setup_id": setup_id,
+        "symbol": sym,
+        "timeframe": timeframe,
+        "modality": str(setup_d.get("modality") or ""),
+        "mt5_error": "" if bars_payload else f"Sin velas {timeframe} en Parquet para el setup {setup_id}",
+        "bars": bars_payload,
+        "levels": levels_enriched,
+        "sessions": sessions,
+        "pivots": pivots,
+        "m1_pivots": m1_pivots,
+        "m15_pivots": m15_pivots,
+        "opening_ranges": ors,
+        "engine_version": str(setup_d.get("engine_version") or row.get("engine_version") or ENGINE_VERSION),
+        "setups": [setup_d],
+        "selected_setup": setup_d,
+        "transitions": transitions,
+        "signal": dict(signal) if signal else None,
+        "trades": [dict(trade)] if trade else [],
+        "selected_trade": dict(trade) if trade else None,
+        "is_setup_reconstruction": True,
     }
 
 

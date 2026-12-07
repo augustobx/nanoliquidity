@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,7 +21,19 @@ import pyarrow.parquet as pq
 from .calendar_service import parse_calendar_events_faireconomy
 from .models import SymbolSpec
 from .mt5_gateway import MT5Gateway, RealMT5Gateway
-from .time_utils import TIMEFRAME_SECONDS, TZ_NY, UTC, mt5_server_msc_to_utc_msc, mt5_server_ts_to_utc, us_known_early_close_ny, us_observed_holiday, utc_to_mt5_server_dt
+from .time_utils import (
+    TIMEFRAME_SECONDS,
+    TZ_LONDON,
+    TZ_NY,
+    TZ_TOKYO,
+    UTC,
+    mt5_server_msc_to_utc_msc,
+    mt5_server_ts_to_utc,
+    session_window_utc,
+    us_known_early_close_ny,
+    us_observed_holiday,
+    utc_to_mt5_server_dt,
+)
 
 
 BAR_CHUNK_DAYS: dict[str, int] = {
@@ -41,6 +54,7 @@ class CoverageReport:
     specs: dict[str, Any]
     joint_high_fidelity_period: dict[str, Any]
     joint_m1_bar_period: dict[str, Any]
+    integrity_summary: dict[str, Any] | None = None
 
 
 class HistoryWarehouse:
@@ -117,6 +131,12 @@ class HistoryWarehouse:
                     spec_json TEXT NOT NULL,
                     costs_json TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS manifest_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
                 """
             )
 
@@ -187,17 +207,34 @@ class HistoryWarehouse:
             )
 
     def rebuild_coverage_and_integrity(self) -> CoverageReport:
-        """Recalcula el manifiesto de cobertura e integridad sobre los Parquet persistidos en disco."""
+        """Recalcula el manifiesto de cobertura e integridad real sobre velas, ticks Bid/Ask y calendario."""
         now_iso = datetime.now(tz=UTC).isoformat()
         items: list[dict[str, Any]] = []
         all_gaps: list[dict[str, Any]] = []
+
+        # Cargar feriados verificables desde calendario descargado antes de auditar velas/ticks
+        cal_holidays: set[Any] = set()
+        cfiles = sorted(self.cal_dir.glob("*.parquet"))
+        cal_df = pd.DataFrame()
+        if cfiles:
+            cdfs = [pd.read_parquet(f) for f in cfiles]
+            cal_df = pd.concat(cdfs, ignore_index=True).drop_duplicates(subset=["event_id"]).sort_values("event_utc")
+            cal_holidays = _extract_calendar_holidays_from_df(cal_df)
+
+        verified_periods: list[dict[str, Any]] = []
+        partial_periods: list[dict[str, Any]] = []
+        unverifiable_periods: list[dict[str, Any]] = []
+        tick_audit_by_sym: dict[str, dict[str, Any]] = {}
+        confirmed_gaps_count = 0
+        unknown_gaps_count = 0
 
         with self._connect() as conn:
             conn.execute("DELETE FROM integrity_gaps")
             conn.execute("DELETE FROM coverage_summary")
 
-            # 1) Velas por símbolo y temporalidad
+            # 1) Velas y ticks por símbolo
             for sym in ("XAUUSD", "NAS100"):
+                m1_df_for_sym = pd.DataFrame(columns=["open_time", "close_time"])
                 for tf in ("H1", "M15", "M5", "M1"):
                     folder = self.bars_dir / sym / tf
                     files = sorted(folder.glob("*.parquet"))
@@ -214,6 +251,7 @@ class HistoryWarehouse:
                             "notes": "Sin archivos Parquet descargados",
                         }
                         items.append(row)
+                        unverifiable_periods.append({"asset": sym, "kind": tf, "reason": "NO_DATA"})
                         conn.execute(
                             "INSERT INTO coverage_summary VALUES(?, ?, NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
                             (sym, tf, row["notes"], now_iso),
@@ -221,20 +259,42 @@ class HistoryWarehouse:
                         continue
 
                     dfs = [pd.read_parquet(f, columns=["open_time", "close_time"]) for f in files]
-                    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["open_time"]).sort_values("open_time")
+                    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+                    if tf == "M1":
+                        m1_df_for_sym = df
                     earliest = int(df["open_time"].iloc[0])
                     latest = int(df["close_time"].iloc[-1])
                     total_rows = int(len(df))
-                    gaps = _detect_df_bar_gaps(df["open_time"].to_numpy(), TIMEFRAME_SECONDS[tf])
+                    gaps = _detect_df_bar_gaps(df["open_time"].to_numpy(), TIMEFRAME_SECONDS[tf], calendar_holidays=cal_holidays, symbol=sym)
+                    unk_tf = 0
+                    conf_tf = 0
                     for g0, g1, dur, rsn in gaps:
+                        is_unk = "UNVERIFIABLE" in rsn or "DESCONOCID" in rsn
+                        if is_unk:
+                            unk_tf += 1
+                            unknown_gaps_count += 1
+                        else:
+                            conf_tf += 1
+                            confirmed_gaps_count += 1
                         all_gaps.append({"asset": sym, "kind": tf, "gap_start_utc": g0, "gap_end_utc": g1, "duration_sec": dur, "reason": rsn})
                         conn.execute(
                             "INSERT INTO integrity_gaps(asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason) VALUES(?, ?, ?, ?, ?, ?)",
                             (sym, tf, g0, g1, dur, rsn),
                         )
 
-                    status = "OK" if len(gaps) == 0 else "CON_HUECOS"
-                    notes = f"{len(files)} archivos mensuales Parquet; {len(gaps)} discontinuidades intradía detectadas"
+                    if conf_tf > 0:
+                        status = "CON_HUECOS"
+                        partial_periods.append({"asset": sym, "kind": tf, "start_utc": earliest, "end_utc": latest, "gaps": conf_tf})
+                    elif unk_tf > 0:
+                        status = "NO_VERIFICABLE"
+                        unverifiable_periods.append({"asset": sym, "kind": tf, "start_utc": earliest, "end_utc": latest, "unknown_gaps": unk_tf})
+                    else:
+                        status = "OK"
+                        verified_periods.append({"asset": sym, "kind": tf, "start_utc": earliest, "end_utc": latest, "rows": total_rows})
+
+                    notes = (
+                        f"{len(files)} archivos Parquet; {conf_tf} hueco(s) confirmado(s), {unk_tf} cierre(s) de causa desconocida"
+                    )
                     row = {
                         "asset": sym,
                         "kind": tf,
@@ -243,6 +303,8 @@ class HistoryWarehouse:
                         "total_rows": total_rows,
                         "total_chunks": len(files),
                         "gap_count": len(gaps),
+                        "confirmed_gaps": conf_tf,
+                        "unknown_gaps": unk_tf,
                         "status": status,
                         "notes": notes,
                     }
@@ -252,7 +314,7 @@ class HistoryWarehouse:
                         (sym, tf, earliest, latest, total_rows, len(files), len(gaps), status, notes, now_iso),
                     )
 
-                # 2) Ticks Bid/Ask
+                # 2) Auditoría real de ticks Bid/Ask (orden, duplicados, bid/ask, spread, huecos vs velas M1 y sesiones)
                 tfolder = self.ticks_dir / sym
                 tfiles = sorted(tfolder.glob("*.parquet"))
                 if not tfiles:
@@ -268,54 +330,68 @@ class HistoryWarehouse:
                         "notes": "Sin ticks históricos descargados",
                     }
                     items.append(row)
+                    tick_audit_by_sym[sym] = {"status": "NO_DATA", "total_ticks": 0}
+                    unverifiable_periods.append({"asset": sym, "kind": "TICKS", "reason": "NO_DATA"})
                     conn.execute(
                         "INSERT INTO coverage_summary VALUES(?, 'TICKS', NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
                         (sym, row["notes"], now_iso),
                     )
                 else:
-                    min_ms = None
-                    max_ms = None
-                    total_t = 0
-                    for tfp in tfiles:
-                        tdf = pd.read_parquet(tfp, columns=["time_msc"])
-                        if len(tdf) == 0:
-                            continue
-                        total_t += int(len(tdf))
-                        f_min = int(tdf["time_msc"].min())
-                        f_max = int(tdf["time_msc"].max())
-                        min_ms = f_min if min_ms is None else min(min_ms, f_min)
-                        max_ms = f_max if max_ms is None else max(max_ms, f_max)
-                    earliest = min_ms // 1000 if min_ms is not None else None
-                    latest = max_ms // 1000 if max_ms is not None else None
-                    notes = f"{len(tfiles)} archivos mensuales Parquet de ticks reales Bid/Ask"
+                    t_audit, t_gaps = _audit_symbol_ticks(sym, tfiles, m1_df_for_sym, cal_holidays)
+                    tick_audit_by_sym[sym] = t_audit
+                    for g0, g1, dur, rsn in t_gaps:
+                        is_unk = "UNVERIFIABLE" in rsn or "DESCONOCID" in rsn
+                        if is_unk:
+                            unknown_gaps_count += 1
+                        else:
+                            confirmed_gaps_count += 1
+                        all_gaps.append({"asset": sym, "kind": "TICKS", "gap_start_utc": g0, "gap_end_utc": g1, "duration_sec": dur, "reason": rsn})
+                        conn.execute(
+                            "INSERT INTO integrity_gaps(asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason) VALUES(?, 'TICKS', ?, ?, ?, ?)",
+                            (sym, g0, g1, dur, rsn),
+                        )
+
+                    t_status = str(t_audit["status"])
+                    if t_status == "OK":
+                        verified_periods.append({"asset": sym, "kind": "TICKS", "start_utc": t_audit["earliest_utc"], "end_utc": t_audit["latest_utc"], "rows": t_audit["total_ticks"]})
+                    elif t_status in ("CON_HUECOS", "CON_ADVERTENCIAS"):
+                        partial_periods.append({"asset": sym, "kind": "TICKS", "start_utc": t_audit["earliest_utc"], "end_utc": t_audit["latest_utc"], "gaps": len(t_gaps)})
+                    else:
+                        unverifiable_periods.append({"asset": sym, "kind": "TICKS", "start_utc": t_audit["earliest_utc"], "end_utc": t_audit["latest_utc"], "reason": t_audit.get("notes", "")})
+
+                    notes = (
+                        f"{t_audit['chunks']} archivos Parquet; cobertura M1={t_audit['m1_bars_covered_pct']}%; "
+                        f"dups={t_audit['exact_duplicates']}, mismo_ms={t_audit['same_ms_distinct']}, "
+                        f"inválidos={t_audit['invalid_quotes']}, no_mono={t_audit['non_monotonic']}, "
+                        f"huecos={len(t_gaps)}"
+                    )
                     row = {
                         "asset": sym,
                         "kind": "TICKS",
-                        "earliest_utc": earliest,
-                        "latest_utc": latest,
-                        "total_rows": total_t,
-                        "total_chunks": len(tfiles),
-                        "gap_count": 0,
-                        "status": "OK" if total_t > 0 else "NO_DATA",
+                        "earliest_utc": t_audit["earliest_utc"],
+                        "latest_utc": t_audit["latest_utc"],
+                        "total_rows": t_audit["total_ticks"],
+                        "total_chunks": t_audit["chunks"],
+                        "gap_count": len(t_gaps),
+                        "confirmed_gaps": t_audit["confirmed_gaps"],
+                        "unknown_gaps": t_audit["unverifiable_gaps"],
+                        "status": t_status,
                         "notes": notes,
+                        "audit": t_audit,
                     }
                     items.append(row)
                     conn.execute(
-                        "INSERT INTO coverage_summary VALUES(?, 'TICKS', ?, ?, ?, ?, 0, ?, ?, ?)",
-                        (sym, earliest, latest, total_t, len(tfiles), row["status"], notes, now_iso),
+                        "INSERT INTO coverage_summary VALUES(?, 'TICKS', ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (sym, t_audit["earliest_utc"], t_audit["latest_utc"], t_audit["total_ticks"], t_audit["chunks"], len(t_gaps), t_status, notes, now_iso),
                     )
 
             # 3) Calendario económico histórico
-            cfiles = sorted(self.cal_dir.glob("*.parquet"))
-            if cfiles:
-                cdfs = [pd.read_parquet(f) for f in cfiles]
-                cdf = pd.concat(cdfs, ignore_index=True).drop_duplicates(subset=["event_id"]).sort_values("event_utc")
-                c_earliest = int(cdf["event_utc"].min())
-                c_latest = int(cdf["event_utc"].max())
-                # Extender cobertura al inicio del mes más antiguo / fin del mes más reciente descargado
+            if not cal_df.empty:
+                c_earliest = int(cal_df["event_utc"].min())
+                c_latest = int(cal_df["event_utc"].max())
                 c_start_month = _month_start_utc(c_earliest)
                 c_end_month = _month_end_utc(c_latest)
-                c_rows = int(len(cdf))
+                c_rows = int(len(cal_df))
                 c_item = {
                     "asset": "USD_CALENDAR",
                     "kind": "CALENDAR",
@@ -328,6 +404,7 @@ class HistoryWarehouse:
                     "notes": f"{c_rows} eventos reales en {len(cfiles)} archivos mensuales",
                 }
                 items.append(c_item)
+                verified_periods.append({"asset": "USD_CALENDAR", "kind": "CALENDAR", "start_utc": c_start_month, "end_utc": c_end_month, "rows": c_rows})
                 conn.execute(
                     "INSERT INTO coverage_summary VALUES('USD_CALENDAR', 'CALENDAR', ?, ?, ?, ?, 0, 'OK', ?, ?)",
                     (c_start_month, c_end_month, c_rows, len(cfiles), c_item["notes"], now_iso),
@@ -345,10 +422,26 @@ class HistoryWarehouse:
                     "notes": "Sin eventos históricos de calendario descargados",
                 }
                 items.append(c_item)
+                unverifiable_periods.append({"asset": "USD_CALENDAR", "kind": "CALENDAR", "reason": "NO_DATA"})
                 conn.execute(
                     "INSERT INTO coverage_summary VALUES('USD_CALENDAR', 'CALENDAR', NULL, NULL, 0, 0, 0, 'NO_DATA', ?, ?)",
                     (c_item["notes"], now_iso),
                 )
+
+            integrity_summary = {
+                "version": "1.2.0",
+                "verified_periods": verified_periods,
+                "partial_periods": partial_periods,
+                "unverifiable_periods": unverifiable_periods,
+                "confirmed_gaps_count": confirmed_gaps_count,
+                "unknown_gaps_count": unknown_gaps_count,
+                "tick_audit": tick_audit_by_sym,
+                "note": "Auditoría integral de velas, ticks Bid/Ask, calendario US verificable y cierres anticipados explícitos.",
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO manifest_meta(key, value_json, updated_utc) VALUES('integrity_summary', ?, ?)",
+                (json.dumps(integrity_summary, ensure_ascii=False), now_iso),
+            )
 
         specs: dict[str, Any] = {}
         for sym in ("XAUUSD", "NAS100"):
@@ -356,23 +449,33 @@ class HistoryWarehouse:
             if sp.exists():
                 specs[sym] = json.loads(sp.read_text(encoding="utf-8"))
 
-        # Calcular período conjunto de alta fidelidad (velas + ticks + calendario)
         joint_hf = _compute_joint_window(items, require_ticks=True)
         joint_m1 = _compute_joint_window(items, require_ticks=False)
+
+        # Priorizar huecos de velas OHLC antes que micro-huecos de ticks para que nunca queden truncados
+        bar_first_gaps = sorted(all_gaps, key=lambda g: (1 if g.get("kind") == "TICKS" else 0, int(g.get("gap_start_utc") or 0)))
 
         return CoverageReport(
             generated_utc=now_iso,
             items=items,
-            gaps=all_gaps[:200],
+            gaps=bar_first_gaps[:500],
             specs=specs,
             joint_high_fidelity_period=joint_hf,
             joint_m1_bar_period=joint_m1,
+            integrity_summary=integrity_summary,
         )
 
     def get_cached_coverage(self, recompute_if_empty: bool = True) -> CoverageReport:
-        """Lee cobertura e integridad ya calculadas desde manifest.sqlite3 (<5ms) evitando re-escanear 1,100+ Parquets."""
+        """Lee cobertura e integridad ya calculadas desde manifest.sqlite3 (<5ms) evitando re-escanear Parquets."""
+        integrity_summary: dict[str, Any] | None = None
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM coverage_summary").fetchall()
+            meta_row = conn.execute("SELECT value_json FROM manifest_meta WHERE key='integrity_summary'").fetchone()
+            if meta_row:
+                try:
+                    integrity_summary = json.loads(str(meta_row["value_json"]))
+                except Exception:
+                    integrity_summary = None
             if not rows:
                 if recompute_if_empty:
                     return self.rebuild_coverage_and_integrity()
@@ -382,7 +485,7 @@ class HistoryWarehouse:
             else:
                 items = [dict(r) for r in rows]
                 gen_utc = str(items[0].get("updated_utc") or datetime.now(tz=UTC).isoformat())
-                gaps = [dict(r) for r in conn.execute("SELECT asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason FROM integrity_gaps LIMIT 200").fetchall()]
+                gaps = [dict(r) for r in conn.execute("SELECT asset, kind, gap_start_utc, gap_end_utc, duration_sec, reason FROM integrity_gaps ORDER BY CASE WHEN kind='TICKS' THEN 1 ELSE 0 END, gap_start_utc ASC LIMIT 500").fetchall()]
 
         specs: dict[str, Any] = {}
         for sym in ("XAUUSD", "NAS100"):
@@ -397,6 +500,7 @@ class HistoryWarehouse:
             specs=specs,
             joint_high_fidelity_period=_compute_joint_window(items, require_ticks=True),
             joint_m1_bar_period=_compute_joint_window(items, require_ticks=False),
+            integrity_summary=integrity_summary,
         )
 
     def load_bars_df(self, symbol: str, timeframe: str, start_utc: int | None = None, end_utc: int | None = None) -> pd.DataFrame:
@@ -470,8 +574,80 @@ def _filter_monthly_files(files: list[Path], start_utc: int | None, end_utc: int
     return [f for f in files if s_ym <= f.stem <= e_ym]
 
 
-def _detect_df_bar_gaps(open_times: Any, tf_sec: int) -> list[tuple[int, int, int, str]]:
-    """Detecta huecos intradía reales excluyendo fines de semana, mantenimiento diario 16:54-18:05 NY, cierres anticipados y feriados US."""
+def _extract_calendar_holidays_from_df(cal_df: pd.DataFrame) -> set[Any]:
+    """Extrae fechas NY con eventos verificables de feriado bancario/bursátil desde el calendario económico."""
+    out: set[Any] = set()
+    if cal_df.empty:
+        return out
+    kw = ("holiday", "early close", "thanksgiving", "labor day", "christmas", "good friday", "independence day", "memorial day", "juneteenth", "new year")
+    for row in cal_df.itertuples(index=False):
+        title = str(getattr(row, "title", "") or "").lower()
+        if any(k in title for k in kw):
+            ev_ts = int(getattr(row, "event_utc", 0) or 0)
+            if ev_ts > 0:
+                out.add(datetime.fromtimestamp(ev_ts, tz=UTC).astimezone(TZ_NY).date())
+    return out
+
+
+def _classify_discontinuity_reason(
+    prev_end_utc: int,
+    curr_start_utc: int,
+    symbol: str = "",
+    calendar_holidays: set[Any] | None = None,
+) -> tuple[bool, str, str]:
+    """Clasifica si una discontinuidad corresponde a cierre legítimo verificable, hueco confirmado o causa desconocida.
+
+    Retorna: (is_legitimate_closure, category, reason_text).
+    """
+    diff = int(curr_start_utc - prev_end_utc)
+    prev_ny = datetime.fromtimestamp(prev_end_utc, tz=UTC).astimezone(TZ_NY)
+    curr_ny = datetime.fromtimestamp(curr_start_utc, tz=UTC).astimezone(TZ_NY)
+
+    is_weekend = (prev_ny.weekday() == 4 and curr_ny.weekday() in (6, 0) and prev_ny.hour >= 15) or (
+        prev_ny.weekday() in (4, 5, 6) and diff >= 36 * 3600
+    )
+    if is_weekend:
+        return True, "MARKET_CLOSED", "Cierre de fin de semana"
+
+    is_daily_break = 16 <= prev_ny.hour <= 17 and 17 <= curr_ny.hour <= 18 and diff <= 95 * 60
+    if is_daily_break:
+        return True, "MAINTENANCE", "Mantenimiento diario rollover 17:00 NY"
+
+    # Cierre anticipado SOLO si coincide con horario real conocido del símbolo
+    ec_map = us_known_early_close_ny(prev_ny.date())
+    if ec_map:
+        close_hhmm = ec_map.get(symbol) if symbol in ec_map else ec_map.get("NAS100")
+        if close_hhmm:
+            ch, cm = (int(x) for x in close_hhmm.split(":"))
+            exp_close_mins = ch * 60 + cm
+            prev_mins = prev_ny.hour * 60 + prev_ny.minute
+            if prev_mins >= (exp_close_mins - 20) and diff >= 3600:
+                return True, "EARLY_CLOSE", f"Cierre anticipado programado ({close_hhmm} NY)"
+
+    # Feriado SOLO si existe respaldo verificable en calendario o feriado US observado (nunca por duración)
+    hol_prev = us_observed_holiday(prev_ny.date())
+    hol_curr = us_observed_holiday(curr_ny.date())
+    is_hol = (
+        (hol_prev is not None and hol_prev != "FIN_DE_SEMANA")
+        or (hol_curr is not None and hol_curr != "FIN_DE_SEMANA")
+        or bool(calendar_holidays and (prev_ny.date() in calendar_holidays or curr_ny.date() in calendar_holidays))
+    )
+    if is_hol and diff >= 3600:
+        return True, "HOLIDAY", "Cierre por feriado verificable"
+
+    # Multi-hora en día hábil sin calendario verificable -> no inventar feriado, marcar cobertura desconocida
+    if diff >= 3 * 3600:
+        return False, "UNVERIFIABLE_CLOSURE", f"Cierre/pausa extensa {diff}s sin respaldo de calendario (UNVERIFIABLE_DESCONOCIDA)"
+    return False, "DATA_MISSING_GAP", f"Hueco intradía confirmado {diff}s (DATA_MISSING_GAP)"
+
+
+def _detect_df_bar_gaps(
+    open_times: Any,
+    tf_sec: int,
+    calendar_holidays: set[Any] | None = None,
+    symbol: str = "",
+) -> list[tuple[int, int, int, str]]:
+    """Detecta huecos intradía reales e incidentes no verificables excluyendo solo cierres legítimos respaldados."""
     if len(open_times) < 2:
         return []
     gaps: list[tuple[int, int, int, str]] = []
@@ -481,22 +657,181 @@ def _detect_df_bar_gaps(open_times: Any, tf_sec: int) -> list[tuple[int, int, in
         prev_t = int(open_times[idx])
         curr_t = int(open_times[idx + 1])
         diff = curr_t - prev_t
-        prev_ny = datetime.fromtimestamp(prev_t + tf_sec, tz=UTC).astimezone(TZ_NY)
-        curr_ny = datetime.fromtimestamp(curr_t, tz=UTC).astimezone(TZ_NY)
-        is_weekend = (prev_ny.weekday() == 4 and curr_ny.weekday() in (6, 0)) or diff >= 36 * 3600
-        is_daily_break = 16 <= prev_ny.hour <= 17 and 17 <= curr_ny.hour <= 18 and diff <= 95 * 60
-        ec_map = us_known_early_close_ny(prev_ny.date())
-        prev_mins = prev_ny.hour * 60 + prev_ny.minute
-        is_early_close = bool(ec_map) and prev_mins >= (12 * 60 + 45) and diff >= 7200
-        hol_prev = us_observed_holiday(prev_ny.date())
-        hol_curr = us_observed_holiday(curr_ny.date())
-        is_holiday_close = (
-            (hol_prev is not None and hol_prev != "FIN_DE_SEMANA" and diff >= 14400)
-            or (hol_curr is not None and hol_curr != "FIN_DE_SEMANA" and diff >= 14400)
-        )
-        if not is_weekend and not is_daily_break and not is_early_close and not is_holiday_close:
-            gaps.append((prev_t + tf_sec, curr_t, diff, f"Hueco intradía {diff}s (DATA_MISSING_GAP)"))
+        legit, _cat, rsn = _classify_discontinuity_reason(prev_t + tf_sec, curr_t, symbol=symbol, calendar_holidays=calendar_holidays)
+        if not legit:
+            gaps.append((prev_t + tf_sec, curr_t, diff, rsn))
     return gaps
+
+
+def _audit_symbol_ticks(
+    symbol: str,
+    tfiles: list[Path],
+    m1_df: pd.DataFrame,
+    calendar_holidays: set[Any] | None = None,
+) -> tuple[dict[str, Any], list[tuple[int, int, int, str]]]:
+    """Audita integridad completa de ticks Bid/Ask reales ya descargados sin re-descargar datos."""
+    now_ms = int(datetime.now(tz=UTC).timestamp() * 1000) + 60_000
+    min_valid_ms = EARLIEST_SEARCH_UTC * 1000
+
+    total_ticks = 0
+    non_monotonic = 0
+    exact_duplicates = 0
+    same_ms_distinct = 0
+    invalid_quotes = 0
+    negative_spreads = 0
+    incoherent_timestamps = 0
+    earliest_ms: int | None = None
+    latest_ms: int | None = None
+    prev_tail_row: tuple[int, float, float, int] | None = None
+
+    m1_opens = m1_df["open_time"].to_numpy(dtype="int64") if not m1_df.empty else np.empty(0, dtype="int64")
+    m1_closes = m1_df["close_time"].to_numpy(dtype="int64") if not m1_df.empty else np.empty(0, dtype="int64")
+    m1_covered_bars = 0
+    m1_total_window_bars = 0
+
+    all_gaps: list[tuple[int, int, int, str]] = []
+    confirmed_gaps = 0
+    unverifiable_gaps = 0
+    quiet_intervals = 0
+    spread_medians: list[float] = []
+    max_spread = 0.0
+
+    for tfp in tfiles:
+        tdf = pd.read_parquet(tfp, columns=["time_msc", "bid", "ask", "flags"])
+        if len(tdf) == 0:
+            continue
+        tms = tdf["time_msc"].to_numpy(dtype="int64")
+        bids = tdf["bid"].to_numpy(dtype="float64")
+        asks = tdf["ask"].to_numpy(dtype="float64")
+        flags = tdf["flags"].to_numpy(dtype="int64")
+        n = int(len(tms))
+        total_ticks += n
+
+        f_min = int(tms.min())
+        f_max = int(tms.max())
+        earliest_ms = f_min if earliest_ms is None else min(earliest_ms, f_min)
+        latest_ms = f_max if latest_ms is None else max(latest_ms, f_max)
+
+        # Validaciones de cotización y timestamps
+        bad_q = (~np.isfinite(bids)) | (~np.isfinite(asks)) | (bids <= 0.0) | (asks <= 0.0) | (asks < bids)
+        invalid_quotes += int(np.count_nonzero(bad_q))
+        negative_spreads += int(np.count_nonzero(asks < bids))
+        incoherent_timestamps += int(np.count_nonzero((tms < min_valid_ms) | (tms > now_ms)))
+
+        valid_sp = asks[~bad_q] - bids[~bad_q]
+        if len(valid_sp) > 0:
+            spread_medians.append(float(np.median(valid_sp)))
+            max_spread = max(max_spread, float(np.max(valid_sp)))
+
+        # Chequear frontera con archivo mensual anterior
+        if prev_tail_row is not None:
+            pt, pb, pa_, pf = prev_tail_row
+            if tms[0] < pt:
+                non_monotonic += 1
+            elif tms[0] == pt:
+                if bids[0] == pb and asks[0] == pa_ and flags[0] == pf:
+                    exact_duplicates += 1
+                else:
+                    same_ms_distinct += 1
+            elif tms[0] - pt >= 120_000:
+                g0, g1 = int(pt // 1000), int(tms[0] // 1000)
+                # Contar solo barras M1 ÍNTEGRAMENTE contenidas en (g0, g1) para no confundir borde de apertura/cierre
+                m1_in = int(np.searchsorted(m1_closes, g1 - 1, side="right") - np.searchsorted(m1_opens, g0 + 60, side="left")) if len(m1_opens) else 0
+                if m1_in > 0:
+                    confirmed_gaps += 1
+                    all_gaps.append((g0, g1, g1 - g0, f"TICK_MISSING_DATA: {m1_in} velas M1 sin ticks Bid/Ask ({g1 - g0}s)"))
+                else:
+                    legit, cat, rsn = _classify_discontinuity_reason(g0, g1, symbol=symbol, calendar_holidays=calendar_holidays)
+                    if not legit:
+                        if g1 - g0 < 300:
+                            quiet_intervals += 1
+                        else:
+                            unverifiable_gaps += 1
+                            all_gaps.append((g0, g1, g1 - g0, f"UNVERIFIABLE_TICKS: {rsn}"))
+
+        if n >= 2:
+            diffs = tms[1:] - tms[:-1]
+            non_monotonic += int(np.count_nonzero(diffs < 0))
+            same_ms_idx = (diffs == 0).nonzero()[0]
+            if len(same_ms_idx) > 0:
+                is_ex = (bids[same_ms_idx] == bids[same_ms_idx + 1]) & (asks[same_ms_idx] == asks[same_ms_idx + 1]) & (flags[same_ms_idx] == flags[same_ms_idx + 1])
+                dup_cnt = int(np.count_nonzero(is_ex))
+                exact_duplicates += dup_cnt
+                same_ms_distinct += int(len(same_ms_idx) - dup_cnt)
+
+            gap_idx = (diffs >= 120_000).nonzero()[0]
+            for gi in gap_idx:
+                g0 = int(tms[gi] // 1000)
+                g1 = int(tms[gi + 1] // 1000)
+                dur = g1 - g0
+                m1_in = int(np.searchsorted(m1_closes, g1 - 1, side="right") - np.searchsorted(m1_opens, g0 + 60, side="left")) if len(m1_opens) else 0
+                if m1_in > 0:
+                    confirmed_gaps += 1
+                    all_gaps.append((g0, g1, dur, f"TICK_MISSING_DATA: {m1_in} velas M1 sin ticks Bid/Ask ({dur}s)"))
+                else:
+                    legit, _cat, rsn = _classify_discontinuity_reason(g0, g1, symbol=symbol, calendar_holidays=calendar_holidays)
+                    if not legit:
+                        if dur < 300:
+                            quiet_intervals += 1
+                        else:
+                            unverifiable_gaps += 1
+                            all_gaps.append((g0, g1, dur, f"UNVERIFIABLE_TICKS: {rsn}"))
+
+        # Correspondencia vectorizada contra barras M1 dentro de este rango temporal
+        if len(m1_opens) > 0:
+            s_sec = f_min // 1000
+            e_sec = f_max // 1000
+            b0 = int(np.searchsorted(m1_opens, s_sec, side="left"))
+            b1 = int(np.searchsorted(m1_opens, e_sec, side="right"))
+            if b1 > b0:
+                sub_o = m1_opens[b0:b1] * 1000
+                sub_c = (m1_closes[b0:b1] * 1000) - 1
+                idx_l = np.searchsorted(tms, sub_o, side="left")
+                idx_r = np.searchsorted(tms, sub_c, side="right")
+                m1_total_window_bars += int(b1 - b0)
+                m1_covered_bars += int(np.count_nonzero(idx_r > idx_l))
+
+        prev_tail_row = (int(tms[-1]), float(bids[-1]), float(asks[-1]), int(flags[-1]))
+
+    cov_pct = round(100.0 * m1_covered_bars / m1_total_window_bars, 2) if m1_total_window_bars > 0 else 0.0
+    earliest_utc = earliest_ms // 1000 if earliest_ms is not None else None
+    latest_utc = latest_ms // 1000 if latest_ms is not None else None
+
+    if total_ticks == 0:
+        status = "NO_DATA"
+    elif confirmed_gaps > 0 or invalid_quotes > 0 or non_monotonic > 0 or incoherent_timestamps > 0:
+        status = "CON_HUECOS"
+    elif unverifiable_gaps > 0:
+        status = "NO_VERIFICABLE"
+    elif cov_pct < 95.0 or exact_duplicates > 0:
+        status = "CON_ADVERTENCIAS"
+    else:
+        status = "OK"
+
+    audit = {
+        "symbol": symbol,
+        "chunks": len(tfiles),
+        "total_ticks": total_ticks,
+        "earliest_utc": earliest_utc,
+        "latest_utc": latest_utc,
+        "non_monotonic": non_monotonic,
+        "exact_duplicates": exact_duplicates,
+        "same_ms_distinct": same_ms_distinct,
+        "invalid_quotes": invalid_quotes,
+        "negative_spreads": negative_spreads,
+        "incoherent_timestamps": incoherent_timestamps,
+        "quiet_intervals_under_5m": quiet_intervals,
+        "confirmed_gaps": confirmed_gaps,
+        "unverifiable_gaps": unverifiable_gaps,
+        "m1_bars_in_window": m1_total_window_bars,
+        "m1_bars_covered": m1_covered_bars,
+        "m1_bars_covered_pct": cov_pct,
+        "median_spread_approx": round(float(np.median(spread_medians)), 5) if spread_medians else None,
+        "max_spread": round(max_spread, 5),
+        "status": status,
+        "notes": f"Cobertura M1 {cov_pct}%, huecos={confirmed_gaps}, no_verif={unverifiable_gaps}",
+    }
+    return audit, all_gaps
 
 
 def _compute_joint_window(items: list[dict[str, Any]], require_ticks: bool) -> dict[str, Any]:

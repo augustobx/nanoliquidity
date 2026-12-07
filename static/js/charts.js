@@ -2,10 +2,7 @@
 (function () {
   "use strict";
 
-  let mainChart = null;
-  let mainResizeObs = null;
-  let candleSeries = null;
-  let priceLines = [];
+  const financialCharts = {};
   let curveChart = null;
   let curveResizeObs = null;
   let ddChart = null;
@@ -141,16 +138,13 @@
     const el = document.getElementById(containerId);
     if (!el) return;
 
-    if (mainResizeObs) {
-      mainResizeObs.disconnect();
-      mainResizeObs = null;
+    const prevInst = financialCharts[containerId];
+    if (prevInst) {
+      if (prevInst.resizeObs) prevInst.resizeObs.disconnect();
+      if (prevInst.chart) prevInst.chart.remove();
+      delete financialCharts[containerId];
     }
-    if (mainChart) {
-      mainChart.remove();
-      mainChart = null;
-      candleSeries = null;
-      priceLines = [];
-    }
+    let priceLines = [];
 
     if (!window.LightweightCharts) {
       el.innerHTML =
@@ -171,11 +165,11 @@
     }
 
     el.innerHTML = "";
-    const ov = overlays || {};
+    const ov = Object.assign({ levels: true, m15Swings: true, eqZones: true, consumedLevels: false, sessions: true, orb: true, pivots: true, setups: true }, overlays || {});
     const tc = themeColors();
     const chartH = el.clientHeight > 220 ? el.clientHeight : 520;
 
-    mainChart = window.LightweightCharts.createChart(el, {
+    const chart = window.LightweightCharts.createChart(el, {
       width: safeWidth(el),
       height: chartH,
       layout: { background: { color: tc.bg }, textColor: tc.text },
@@ -190,7 +184,7 @@
       localization: { timeFormatter: argTimeFormatter },
     });
 
-    candleSeries = mainChart.addCandlestickSeries({
+    const candleSeries = chart.addCandlestickSeries({
       upColor: "#059669",
       downColor: "#DC2626",
       borderVisible: false,
@@ -212,21 +206,53 @@
       priceLines.push(ln);
     };
 
-    // 1) Niveles PDH / PDL y sesiones
-    if (ov.levels) {
-      (payload.levels || []).slice(0, 16).forEach((lvl) => {
-        const lbl = (() => {
-          try {
-            return JSON.parse(lvl.merged_labels_json || "[]").join("/") || lvl.level_type;
-          } catch (e) {
-            return lvl.level_type;
-          }
-        })();
-        const isHigh = lvl.direction_side === "HIGH";
-        let color = isHigh ? "#DC2626" : "#2563EB";
-        if (lbl.includes("PDH") || lbl.includes("PDL")) color = "#D97706";
-        addLine(lvl.price, lbl + " (" + lvl.status + ")", color, lvl.status === "AVAILABLE" ? 0 : 2);
-      });
+    const eqZoneBoxes = [];
+    const minBarT0 = bars[0].time;
+    const maxBarT0 = bars[bars.length - 1].time;
+
+    // 1) Niveles de liquidez (PDH/PDL, Sesiones, M15 Swings, Equal Highs/Lows)
+    (payload.levels || []).slice(0, 32).forEach((lvl) => {
+      const st = String(lvl.status || "AVAILABLE");
+      const isConsumed = st !== "AVAILABLE" && st !== "IN_PROGRESS";
+      if (isConsumed && !ov.consumedLevels) return;
+      const lbl = (() => {
+        try {
+          return JSON.parse(lvl.merged_labels_json || "[]").join("/") || lvl.level_type;
+        } catch (e) {
+          return lvl.level_type;
+        }
+      })();
+      const cat = String(lvl.category || "");
+      const isEq = cat === "M15_EQUAL_LEVELS" || lbl.includes("EQUAL");
+      const isM15Sw = cat === "M15_STRUCTURE" || (lbl.includes("M15_SWING") && !isEq);
+      if (isEq && !ov.eqZones) return;
+      if (isM15Sw && !ov.m15Swings) return;
+      if (!isEq && !isM15Sw && !ov.levels) return;
+
+      const isHigh = lvl.direction_side === "HIGH";
+      let color = isHigh ? "#DC2626" : "#2563EB";
+      if (lbl.includes("PDH") || lbl.includes("PDL")) color = "#D97706";
+      else if (isEq) color = "#7C3AED";
+      else if (isM15Sw) color = "#0F766E";
+      if (isConsumed) color = "#94A3B8";
+      addLine(lvl.price, lbl + " (" + st + ")", color, isConsumed ? 3 : (isM15Sw ? 1 : 0));
+
+      const zLo = lvl.zone_low != null ? Number(lvl.zone_low) : Number(lvl.price);
+      const zHi = lvl.zone_high != null ? Number(lvl.zone_high) : Number(lvl.price);
+      if (ov.eqZones && isEq && zHi > zLo) {
+        eqZoneBoxes.push({
+          tStart: Math.max(minBarT0, Number(lvl.available_from_utc || minBarT0)),
+          tEnd: maxBarT0,
+          p1: zLo,
+          p2: zHi,
+          fill: isConsumed ? "rgba(148, 163, 184, 0.08)" : "rgba(124, 58, 237, 0.11)",
+          stroke: color,
+          label: lbl,
+        });
+      }
+    });
+    if (eqZoneBoxes.length && typeof candleSeries.attachPrimitive === "function") {
+      candleSeries.attachPrimitive(new TradeBoxesPrimitive(chart, candleSeries, eqZoneBoxes));
     }
 
     // 2) Rangos de sesiones Asia / Londres / Nueva York
@@ -249,7 +275,7 @@
     const minBarT = bars[0].time;
     const maxBarT = bars[bars.length - 1].time;
 
-    // 4) Pivotes 2+2
+    // 4) Pivotes 2+2 (actuales y M15)
     if (ov.pivots) {
       (payload.pivots || []).forEach((p) => {
         const bt = nearestBarTime(bars, Number(p.bar_open_time));
@@ -263,14 +289,28 @@
         });
       });
     }
+    if (ov.m15Swings && payload.timeframe !== "M15") {
+      (payload.m15_pivots || []).forEach((p) => {
+        if (Number(p.bar_open_time) < minBarT || Number(p.bar_open_time) > maxBarT) return;
+        markers.push({
+          time: nearestBarTime(bars, Number(p.bar_open_time)),
+          position: p.kind === "HIGH" ? "aboveBar" : "belowBar",
+          color: "#0F766E",
+          shape: p.kind === "HIGH" ? "arrowDown" : "arrowUp",
+          text: p.kind === "HIGH" ? "M15 H" : "M15 L",
+        });
+      });
+    }
 
-    // 5) Setups estratégicos (Barrido, Recuperación, MSS / Ruptura ORB, Retesteo, Gatillo)
+    // 5) Setups estratégicos (Barrido/Rechazo, Confirmación M1 / Ruptura ORB, Retesteo, Gatillo)
     if (ov.setups) {
       const setupList = payload.selected_setup ? [payload.selected_setup] : (payload.setups || []);
       setupList.forEach((s) => {
         if (!s) return;
+        const isRej = String(s.setup_type || "") === "LIQUIDITY_REJECTION";
+        const wickPct = s.wick_ratio != null ? " " + Math.round(Number(s.wick_ratio) * 100) + "%" : "";
         if (s.mss_level != null) {
-          addLine(s.mss_level, s.engine_type === "MOTOR_B_ORB" ? "Nivel ORB" : "Nivel MSS", "#7C3AED", 1);
+          addLine(s.mss_level, s.engine_type === "MOTOR_B_ORB" ? "Nivel ORB" : "Nivel Conf.", "#7C3AED", 1);
         }
         if (s.sweep_bar_time && s.sweep_bar_time >= minBarT && s.sweep_bar_time <= maxBarT) {
           markers.push({
@@ -278,10 +318,10 @@
             position: s.direction === "BUY" ? "belowBar" : "aboveBar",
             color: "#FF6600",
             shape: "circle",
-            text: "Barrido",
+            text: isRej ? ("Rechazo" + wickPct) : "Barrido",
           });
         }
-        if (s.reclaim_bar_time && s.reclaim_bar_time >= minBarT && s.reclaim_bar_time <= maxBarT) {
+        if (!isRej && s.reclaim_bar_time && s.reclaim_bar_time >= minBarT && s.reclaim_bar_time <= maxBarT) {
           markers.push({
             time: nearestBarTime(bars, s.reclaim_bar_time),
             position: s.direction === "BUY" ? "belowBar" : "aboveBar",
@@ -291,13 +331,14 @@
           });
         }
         if (s.mss_bar_time && s.mss_bar_time >= minBarT && s.mss_bar_time <= maxBarT) {
-          const isV11 = String(payload.engine_version || s.engine_version || "").startsWith("1.1");
+          const engV = String(payload.engine_version || s.engine_version || "");
+          const isDirectM1 = engV.startsWith("1.1") || engV.startsWith("1.2");
           markers.push({
             time: nearestBarTime(bars, s.mss_bar_time),
             position: s.direction === "BUY" ? "aboveBar" : "belowBar",
             color: "#7C3AED",
             shape: s.direction === "BUY" ? "arrowUp" : "arrowDown",
-            text: s.engine_type === "MOTOR_B_ORB" ? "Break ORB" : (isV11 ? "Conf. M1" : "MSS"),
+            text: s.engine_type === "MOTOR_B_ORB" ? "Break ORB" : (isDirectM1 ? "Conf. M1" : "MSS"),
           });
         }
         const rtTs = s.retest_bar_time || s.derived_retest_ts;
@@ -335,7 +376,7 @@
 
       if (typeof candleSeries.attachPrimitive === "function") {
         candleSeries.attachPrimitive(
-          new TradeBoxesPrimitive(mainChart, candleSeries, [
+          new TradeBoxesPrimitive(chart, candleSeries, [
             {
               tStart: tIn,
               tEnd: tEndBox,
@@ -399,16 +440,18 @@
       candleSeries.setMarkers(markers);
     }
 
-    mainChart.timeScale().fitContent();
+    chart.timeScale().fitContent();
 
+    let resizeObs = null;
     if (window.ResizeObserver) {
-      mainResizeObs = new ResizeObserver(() => {
-        if (mainChart && el) {
-          mainChart.applyOptions({ width: safeWidth(el) });
+      resizeObs = new ResizeObserver(() => {
+        if (chart && el) {
+          chart.applyOptions({ width: safeWidth(el) });
         }
       });
-      mainResizeObs.observe(el);
+      resizeObs.observe(el);
     }
+    financialCharts[containerId] = { chart: chart, resizeObs: resizeObs };
   };
 
   window.renderEquityCurve = function renderEquityCurve(containerId, curvePoints) {

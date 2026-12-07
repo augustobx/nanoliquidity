@@ -13,7 +13,7 @@ from typing import Any
 
 from .clock import Clock, RealClock
 from .db import Database
-from .models import CloseReason, ModalityId, Side, SymbolSpec
+from .models import CloseReason, ENGINE_VERSION, ModalityId, Side, SymbolSpec
 from .mt5_gateway import MT5Gateway, RETCODE_DESCRIPTIONS
 from .risk import RiskBudgetManager, TradePlan
 from .time_utils import (
@@ -693,6 +693,8 @@ class ExecutionManager:
         fill_ms = getattr(pos_obj, "fill_time_msc", open_ms)
         active_ms = getattr(pos_obj, "sl_tp_active_from_msc", fill_ms)
         sl_audit = getattr(plan, "sl_audit", None) or context_snapshot.get("sl_audit") or {}
+        setup_type = str(context_snapshot.get("setup_type") or ("NASDAQ_OPENING_RANGE" if modality == ModalityId.NASDAQ_OPENING_RANGE.value else ""))
+        interm_refs = getattr(plan, "intermediate_structural_refs", None) or context_snapshot.get("intermediate_refs") or []
 
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -703,8 +705,8 @@ class ExecutionManager:
                     sl_current, tp_current, expected_rr, fill_rr, risk_usd,
                     status, session_name, entry_reason, setup_id, context_snapshot_json, updated_utc,
                     signal_time_msc, request_time_msc, broker_arrival_time_msc, fill_time_msc,
-                    sl_tp_active_from_msc, sl_audit_json, post_fill_adjusted, engine_version
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1.1.0')
+                    sl_tp_active_from_msc, sl_audit_json, post_fill_adjusted, setup_type, intermediate_refs_json, engine_version
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pos_id,
@@ -736,6 +738,9 @@ class ExecutionManager:
                     active_ms,
                     json.dumps(sl_audit, ensure_ascii=False, default=str),
                     1 if post_fill_adjusted else 0,
+                    setup_type,
+                    json.dumps(interm_refs, ensure_ascii=False, default=str),
+                    ENGINE_VERSION,
                 ),
             )
             conn.execute(

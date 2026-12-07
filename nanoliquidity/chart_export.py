@@ -190,17 +190,28 @@ def render_trade_png(
             view_min = min(view_min, sl, tp)
             view_max = max(view_max, sl, tp)
 
-        for lvl in (chart_payload.get("levels") or [])[:12]:
+        for lvl in (chart_payload.get("levels") or [])[:16]:
             lp = float(lvl["price"])
-            if not (view_min <= lp <= view_max):
+            z_lo = float(lvl["zone_low"]) if lvl.get("zone_low") is not None else lp
+            z_hi = float(lvl["zone_high"]) if lvl.get("zone_high") is not None else lp
+            if z_hi < view_min or z_lo > view_max:
                 continue
             try:
                 lbl = "/".join(json.loads(lvl.get("merged_labels_json") or "[]")) or str(lvl["level_type"])
             except Exception:
                 lbl = str(lvl["level_type"])
-            lcol = "#D97706" if ("PDH" in lbl or "PDL" in lbl) else ("#991B1B" if lvl["direction_side"] == "HIGH" else "#1D4ED8")
-            ax.axhline(lp, color=lcol, linestyle=":", linewidth=0.95, alpha=0.85, zorder=2)
-            ax.text(n - 0.5, lp, f" {lbl} ({round(lp, digits)})", color=lcol, fontsize=7.5, va="bottom", ha="right", clip_on=True, bbox=dict(boxstyle="round,pad=0.15", facecolor="#FFFFFF", edgecolor="none", alpha=0.78), zorder=6)
+            cat = str(lvl.get("category") or "")
+            is_daily_sess = ("PDH" in lbl or "PDL" in lbl or cat in ("DAILY", "SESSION"))
+            is_eq = ("EQUAL" in lbl or cat == "M15_EQUAL_LEVELS")
+            lcol = (
+                "#D97706"
+                if ("PDH" in lbl or "PDL" in lbl)
+                else ("#7C3AED" if is_eq else ("#0F766E" if cat == "M15_STRUCTURE" else ("#991B1B" if lvl["direction_side"] == "HIGH" else "#1D4ED8")))
+            )
+            if z_hi > z_lo:
+                ax.axhspan(z_lo, z_hi, facecolor=lcol, alpha=0.10, zorder=1)
+            ax.axhline(lp, color=lcol, linestyle=":" if is_daily_sess else "-.", linewidth=1.05 if is_daily_sess else 0.85, alpha=0.85, zorder=2)
+            ax.text(n - 0.5, lp, f" {lbl} ({round(lp, digits)})", color=lcol, fontsize=7.4, va="bottom", ha="right", clip_on=True, bbox=dict(boxstyle="round,pad=0.15", facecolor="#FFFFFF", edgecolor="none", alpha=0.78), zorder=6)
 
         if sym == "NAS100":
             for orow in (chart_payload.get("opening_ranges") or [])[:1]:
@@ -227,13 +238,17 @@ def render_trade_png(
         ann_list: list[tuple[int, str, str, int]] = []  # (bar_ts, label, color, y_offset_dir)
         sel_setup = chart_payload.get("selected_setup") or {}
         t_min, t_max = int(bars[0]["time"]), int(bars[-1]["time"])
+        is_rejection_setup = str(sel_setup.get("setup_type") or "") == "LIQUIDITY_REJECTION"
+        wick_pct = f" ({round(float(sel_setup['wick_ratio']) * 100.0)}%)" if sel_setup.get("wick_ratio") is not None else ""
         if sel_setup.get("sweep_bar_time") and t_min <= int(sel_setup["sweep_bar_time"]) <= t_max:
-            ann_list.append((int(sel_setup["sweep_bar_time"]), "Barrido", "#EA580C", -1 if direction == "BUY" else 1))
-        if sel_setup.get("reclaim_bar_time") and t_min <= int(sel_setup["reclaim_bar_time"]) <= t_max:
+            ann_list.append((int(sel_setup["sweep_bar_time"]), f"Rechazo{wick_pct}" if is_rejection_setup else "Barrido", "#EA580C", -1 if direction == "BUY" else 1))
+        if not is_rejection_setup and sel_setup.get("reclaim_bar_time") and t_min <= int(sel_setup["reclaim_bar_time"]) <= t_max:
             ann_list.append((int(sel_setup["reclaim_bar_time"]), "Recup.", "#0284C7", -1 if direction == "BUY" else 1))
         if sel_setup.get("mss_bar_time") and t_min <= int(sel_setup["mss_bar_time"]) <= t_max:
             if sel_setup.get("engine_type") == "MOTOR_B_ORB":
                 lbl_m = "Ruptura ORB"
+            elif eng_ver.startswith("1.2"):
+                lbl_m = "Conf. M1"
             elif eng_ver.startswith("1.1"):
                 lbl_m = "Conf. M1 (2+2)"
             else:
@@ -359,7 +374,7 @@ def build_visual_audit_zip(
         # 2) CSV de operaciones enriquecido
         csv_buf = io.StringIO()
         cols = [
-            "position_id", "engine_version", "modality", "symbol", "direction", "volume",
+            "position_id", "engine_version", "modality", "symbol", "direction", "setup_type", "wick_ratio", "volume",
             "requested_entry", "entry_price", "exit_price", "sl_initial", "tp_initial",
             "expected_rr", "fill_rr", "risk_usd", "gross_pnl", "commission_total",
             "swap_total", "fee_total", "net_pnl", "mfe_usd", "mae_usd", "mfe_r", "mae_r",
@@ -439,6 +454,7 @@ def build_visual_audit_zip(
                     "by_session": rep.get("by_session") or {},
                     "monthly_breakdown": rep.get("monthly_breakdown") or [],
                     "daily_breakdown": rep.get("daily_breakdown") or [],
+                    "extended_breakdowns": rep.get("extended_breakdowns") or {},
                 },
                 ensure_ascii=False,
                 indent=2,

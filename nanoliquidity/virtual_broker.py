@@ -447,6 +447,11 @@ class VirtualBrokerGateway:
             "risk_usd": eff_risk,
             "comm_total": comm_rt * vol,
         }
+        td = self._ticks.get(sym)
+        fill_tick_idx = -1
+        if td is not None and len(td["time_msc"]) > 0:
+            fill_tick_idx = int(np.searchsorted(td["time_msc"], arrival_msc, side="right")) - 1
+
         pos = SimpleNamespace(
             ticket=order_id,
             identifier=order_id,
@@ -465,6 +470,8 @@ class VirtualBrokerGateway:
             open_time_msc=fill_time_msc,
             fill_time_msc=fill_time_msc,
             sl_tp_active_from_msc=fill_time_msc,
+            fill_tick_seq=fill_tick_idx,
+            last_tick_idx=fill_tick_idx,
             signal_time_msc=signal_msc,
             request_time_msc=request_msc,
             broker_arrival_time_msc=arrival_msc,
@@ -691,24 +698,28 @@ class VirtualBrokerGateway:
             self._check_ohlc_ambiguity_and_mark(pos, prev_utc, target_utc)
             return
 
-        # Causalidad estricta en milisegundos: NINGÚN tick <= sl_tp_active_from_msc puede afectar SL/TP/MFE/MAE
-        active_after_ms = int(getattr(pos, "sl_tp_active_from_msc", int(pos.open_utc) * 1000)) + 1
-        start_search_ms = max(prev_ms + 1, active_after_ms)
-        if target_ms < start_search_ms:
+        # Causalidad estricta por índice y milisegundo:
+        # 1) NINGÚN tick anterior al fill ni la cotización exacta del fill (fill_tick_seq) puede cerrar la posición.
+        # 2) Ticks posteriores (tick_idx > last_tick_idx) CON time_msc >= fill_time_msc SÍ se procesan aunque compartan el mismo milisegundo!
+        fill_ms = int(getattr(pos, "sl_tp_active_from_msc", int(pos.open_utc) * 1000))
+        if target_ms < fill_ms:
             return
 
-        i0 = int(np.searchsorted(td["time_msc"], start_search_ms, side="left"))
+        last_idx = int(getattr(pos, "last_tick_idx", -1))
+        ms_left = int(np.searchsorted(td["time_msc"], max(prev_ms, fill_ms), side="left"))
+        i0 = max(ms_left, last_idx + 1)
         i1 = int(np.searchsorted(td["time_msc"], target_ms, side="right"))
         if i0 >= i1:
             # Si hay barras M1 cerradas íntegramente posteriores al fill sin ticks reales, marcar discontinuidad
             if self.vb_cfg.enforce_tick_verification:
-                bars = self.get_bars_range(sym, sym, "M1", datetime.fromtimestamp(start_search_ms / 1000.0, tz=UTC), datetime.fromtimestamp(target_utc, tz=UTC)) or []
-                if any(b.open_time * 1000 >= active_after_ms and b.close_time <= int(target_utc) for b in bars):
+                bars = self.get_bars_range(sym, sym, "M1", datetime.fromtimestamp((fill_ms + 1) / 1000.0, tz=UTC), datetime.fromtimestamp(target_utc, tz=UTC)) or []
+                if any(b.open_time * 1000 > fill_ms and b.close_time <= int(target_utc) for b in bars):
                     self.position_certification[pos.identifier] = "UNVERIFIABLE"
                     self.discontinuity_events.append(
                         {"position_id": pos.identifier, "symbol": sym, "from_utc": prev_utc, "to_utc": target_utc, "reason": "Vela M1 sin ticks Bid/Ask correspondientes"}
                     )
             return
+        pos.last_tick_idx = int(i1 - 1)
 
         bids = td["bid"][i0:i1]
         asks = td["ask"][i0:i1]

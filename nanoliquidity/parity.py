@@ -13,17 +13,43 @@ from typing import Any
 
 from .clock import VirtualClock
 from .models import Bar, ENGINE_VERSION, QuoteTick
-from .time_utils import TZ_NY, UTC
+from .time_utils import TZ_NY, UTC, broker_operational_day, resolve_orb_effective_end_utc
 from .virtual_broker import VirtualBrokerConfig, VirtualBrokerGateway
 
 
+# Orden causal determinista cuando varios eventos comparten exactamente el mismo milisegundo
+EVENT_CAUSAL_PRIORITY: dict[str, int] = {
+    "ORDER_FILL": 10,
+    "PENDING_ARRIVAL": 10,
+    "POSITION_CLOSE": 15,
+    "NEWS_BLOCK_START": 20,
+    "DAY_ROLLOVER": 25,
+    "NY_ROLLOVER": 25,
+    "WEEKLY_CLOSE": 30,
+    "BAR_CLOSE_H1": 40,
+    "BAR_CLOSE_M15": 42,
+    "BAR_CLOSE_M5": 44,
+    "BAR_CLOSE_M1": 46,
+    "BAR_CLOSE": 48,
+    "ORB_START": 50,
+    "ORB_END": 52,
+    "ORB_CUTOFF": 54,
+    "NEWS_BLOCK_END": 60,
+    "QUOTE_CHANGE": 70,
+    "LEVEL_CROSS_CHECK": 72,
+    "SETUP_EXPIRY": 80,
+    "ORDER_REQUEST": 85,
+    "DYNAMIC": 90,
+}
+
+
 class ChronologicalEventPlanner:
-    """Planificador cronológico común de eventos (cierres de velas, sesiones, noticias, rollover y fills diferidos)."""
+    """Planificador cronológico común de eventos (cierres H1/M15/M5/M1, sesiones, noticias, rollover, cotizaciones y fills)."""
 
     def __init__(self, start_utc: float, end_utc: float, base_timestamps: list[float] | None = None) -> None:
         self.start_utc = float(start_utc)
         self.end_utc = float(end_utc)
-        self._heap: list[tuple[float, int, str]] = []
+        self._heap: list[tuple[float, int, int, str]] = []
         self._seen: set[tuple[int, str]] = set()
         self._seq = 0
         if base_timestamps:
@@ -32,25 +58,46 @@ class ChronologicalEventPlanner:
 
     def push(self, ts_utc: float, kind: str = "DYNAMIC") -> None:
         t = float(ts_utc)
-        if t > self.end_utc + 1e-9:
+        if t < self.start_utc - 1e-9 or t > self.end_utc + 1e-9:
             return
-        key = (int(round(t * 1000)), kind)
+        ms = int(round(t * 1000))
+        key = (ms, kind)
         if key in self._seen:
             return
         self._seen.add(key)
         self._seq += 1
-        heapq.heappush(self._heap, (t, self._seq, kind))
+        prio = EVENT_CAUSAL_PRIORITY.get(kind, 99)
+        heapq.heappush(self._heap, (t, prio, self._seq, kind))
 
-    def schedule_session_and_rollover_boundaries(self, warmup_start_utc: int, end_utc: int) -> None:
-        """Registra transiciones de rollover 17:00 NY y apertura/cierre ORB NY en el planificador."""
+    def schedule_bar_closes(self, bars_by_sym_tf: dict[tuple[str, str], list[Bar]], warmup_start_utc: int, end_utc: int) -> None:
+        tf_event_map = {"H1": "BAR_CLOSE_H1", "M15": "BAR_CLOSE_M15", "M5": "BAR_CLOSE_M5", "M1": "BAR_CLOSE_M1"}
+        for (_sym, tf), arr in bars_by_sym_tf.items():
+            ev_kind = tf_event_map.get(tf)
+            if not ev_kind:
+                continue
+            for b in arr:
+                if warmup_start_utc <= b.close_time <= end_utc:
+                    self.push(float(b.close_time), ev_kind)
+
+    def schedule_session_and_rollover_boundaries(
+        self,
+        warmup_start_utc: int,
+        end_utc: int,
+        orb_end_ny: str = "16:00",
+        calendar_holidays: set[Any] | None = None,
+    ) -> None:
+        """Registra transiciones de rollover 17:00 NY y apertura/cierre ORB NY (hasta 16:00 o cierre anticipado)."""
         cur_d = datetime.fromtimestamp(warmup_start_utc, tz=UTC).astimezone(TZ_NY).date() - timedelta(days=1)
         end_d = datetime.fromtimestamp(end_utc, tz=UTC).astimezone(TZ_NY).date() + timedelta(days=1)
         while cur_d <= end_d:
             if cur_d.weekday() < 5:
-                for hh, mm, kind in ((9, 30, "ORB_START"), (9, 45, "ORB_END"), (11, 0, "ORB_CUTOFF"), (17, 0, "NY_ROLLOVER")):
+                for hh, mm, kind in ((9, 30, "ORB_START"), (9, 45, "ORB_END"), (17, 0, "NY_ROLLOVER")):
                     dt_u = datetime(cur_d.year, cur_d.month, cur_d.day, hh, mm, tzinfo=TZ_NY).astimezone(UTC).timestamp()
                     if warmup_start_utc <= dt_u <= end_utc:
                         self.push(dt_u, kind)
+                is_hol, eff_end_u, _ = resolve_orb_effective_end_utc(cur_d, orb_end_ny, "NAS100", calendar_holidays=calendar_holidays)
+                if not is_hol and warmup_start_utc <= eff_end_u <= end_utc:
+                    self.push(float(eff_end_u), "ORB_CUTOFF")
             cur_d += timedelta(days=1)
 
     def schedule_news_boundaries(self, cal_events: list[dict[str, Any]], start_utc: int, end_utc: int) -> None:
@@ -66,21 +113,80 @@ class ChronologicalEventPlanner:
         return bool(self._heap)
 
     def pop_next_timestamp(self) -> tuple[float, list[str]]:
-        """Retorna el siguiente timestamp único y todos los tipos de evento coincidentes en ese instante (ms)."""
+        """Retorna el siguiente timestamp único y todos los eventos coincidentes ordenados por prioridad causal."""
         if not self._heap:
             raise IndexError("Planificador vacío")
-        first_t, _, first_kind = heapq.heappop(self._heap)
+        first_t, _, _, first_kind = heapq.heappop(self._heap)
         first_ms = int(round(first_t * 1000))
         kinds = [first_kind]
         while self._heap and int(round(self._heap[0][0] * 1000)) == first_ms:
-            _, _, k = heapq.heappop(self._heap)
+            _, _, _, k = heapq.heappop(self._heap)
             if k not in kinds:
                 kinds.append(k)
+        kinds.sort(key=lambda x: EVENT_CAUSAL_PRIORITY.get(x, 99))
         return first_t, kinds
 
     @property
     def remaining_approx(self) -> int:
         return len(self._heap)
+
+
+class RuntimeEventAdapter:
+    """Adaptador compartido que unifica eventos relevantes entre reloj real (0.5s) y reloj virtual."""
+
+    def __init__(self) -> None:
+        self._last_op_day: str = ""
+        self._last_bar_close: dict[tuple[str, str], int] = {}
+        self._last_quote_sig: dict[str, tuple[float, float]] = {}
+
+    def classify_cycle_events(
+        self,
+        now_ts: int,
+        bars_by_sym: dict[str, dict[str, list[Bar]]],
+        quotes_by_sym: dict[str, QuoteTick | None],
+        has_open_positions: bool,
+        has_active_setups: bool,
+    ) -> tuple[list[str], set[str], bool]:
+        """Devuelve (eventos_detectados, simbolos_con_nueva_vela_o_cambio, requiere_eval_estrategica)."""
+        events: list[str] = []
+        changed_syms: set[str] = set()
+
+        op_day = broker_operational_day(now_ts)
+        if op_day != self._last_op_day:
+            if self._last_op_day:
+                events.append("DAY_ROLLOVER")
+            self._last_op_day = op_day
+            changed_syms.update(("XAUUSD", "NAS100"))
+
+        tf_map = {"H1": "BAR_CLOSE_H1", "M15": "BAR_CLOSE_M15", "M5": "BAR_CLOSE_M5", "M1": "BAR_CLOSE_M1"}
+        bar_closed = False
+        for sym, tf_bars in bars_by_sym.items():
+            for tf, ev_name in tf_map.items():
+                arr = tf_bars.get(tf) or []
+                latest_ct = arr[-1].close_time if arr else 0
+                prev_ct = self._last_bar_close.get((sym, tf), 0)
+                if latest_ct > prev_ct:
+                    self._last_bar_close[(sym, tf)] = latest_ct
+                    events.append(ev_name)
+                    changed_syms.add(sym)
+                    bar_closed = True
+
+        quote_changed = False
+        for sym, q in quotes_by_sym.items():
+            if q is None:
+                continue
+            cur_sig = (round(q.bid, 6), round(q.ask, 6))
+            if self._last_quote_sig.get(sym) != cur_sig:
+                self._last_quote_sig[sym] = cur_sig
+                quote_changed = True
+                changed_syms.add(sym)
+        if quote_changed:
+            events.append("QUOTE_CHANGE")
+
+        # Evaluar estrategia cuando cierra una vela, hay setups activos por expirar o cambia cotización con posición/setup activo
+        needs_eval = bar_closed or has_active_setups or has_open_positions or bool(events and "DAY_ROLLOVER" in events)
+        events.sort(key=lambda x: EVENT_CAUSAL_PRIORITY.get(x, 99))
+        return events, changed_syms, needs_eval
 
 
 STRATEGIC_MODULES = [

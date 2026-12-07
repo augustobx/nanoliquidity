@@ -11,7 +11,7 @@ from .clock import Clock, RealClock
 from .liquidity import detect_pivots
 from .market_data import check_interval_completeness
 from .models import Bar, ENGINE_VERSION, LevelStatus, LiquidityLevel, Pivot, RejectionCode, SetupState, Side
-from .time_utils import TZ_NY, UTC, session_window_utc, us_observed_holiday
+from .time_utils import TZ_NY, UTC, resolve_orb_effective_end_utc, session_window_utc, us_observed_holiday
 
 
 @dataclass
@@ -101,7 +101,7 @@ class ORBSignal:
 
 
 class NasdaqORBEngine:
-    """Motor determinista de Opening Range Breakout (09:30-09:45 NY) con retesteo obligatorio hasta 11:00 NY."""
+    """Motor determinista de Opening Range Breakout (09:30-09:45 NY) con retesteo obligatorio hasta 16:00 NY / cierre regular."""
 
     def __init__(self, cfg: dict[str, Any], clock: Clock | None = None) -> None:
         self.cfg = cfg
@@ -109,6 +109,7 @@ class NasdaqORBEngine:
         self.ranges_by_date: dict[str, OpeningRangeState] = {}
         self.active_setups: dict[str, ORBSetup] = {}
         self.consumed_breakout_bars: set[tuple[str, str, int]] = set()
+        self.rearm_ready: dict[tuple[str, str], bool] = {}
         self.last_m5_time: int = 0
 
     def _compute_structural_sl(
@@ -116,22 +117,45 @@ class NasdaqORBEngine:
         direction: Side,
         retest_extreme: float,
         entry_close: float,
-        or_start_utc: int,
+        breakout_close_utc: int,
         m5_pivots: list[Pivot],
         trigger_close_utc: int,
         tick_size: float,
         observed_spread_px: float = 0.0,
     ) -> tuple[float, float | None, int | None, float, dict[str, Any]]:
-        """Calcula SL estructural comparando extremo del retesteo vs pivote M5 (2+2) confirmado posterior al inicio del rango."""
+        """Calcula SL estructural NAS100 V1.2 usando el extremo completo del retesteo.
+
+        SOLO admite pivotes M5 (2+2) cuya vela origen sea estrictamente posterior al cierre del
+        rompimiento (bar_open_time >= breakout_close_utc) y estén confirmados antes del gatillo.
+        Registra todos los candidatos evaluados y el motivo de aceptación o rechazo.
+        """
         piv_kind = "LOW" if direction == Side.BUY else "HIGH"
-        valid_pivs = [
-            p
-            for p in m5_pivots
-            if p.kind == piv_kind
-            and p.confirmed_at_utc <= trigger_close_utc
-            and p.bar_open_time >= or_start_utc
-            and ((p.price < entry_close) if direction == Side.BUY else (p.price > entry_close))
-        ]
+        valid_pivs: list[Pivot] = []
+        candidates_audit: list[dict[str, Any]] = []
+        for p in m5_pivots:
+            if p.kind != piv_kind:
+                continue
+            if p.bar_open_time < breakout_close_utc:
+                candidates_audit.append(
+                    {"price": p.price, "origin_utc": p.bar_open_time, "confirmed_at_utc": p.confirmed_at_utc, "accepted": False, "reason": "PRE_BREAKOUT_REJECTED"}
+                )
+                continue
+            if p.confirmed_at_utc > trigger_close_utc:
+                candidates_audit.append(
+                    {"price": p.price, "origin_utc": p.bar_open_time, "confirmed_at_utc": p.confirmed_at_utc, "accepted": False, "reason": "FUTURE_UNCONFIRMED_REJECTED"}
+                )
+                continue
+            valid_dir = (p.price < entry_close) if direction == Side.BUY else (p.price > entry_close)
+            if not valid_dir:
+                candidates_audit.append(
+                    {"price": p.price, "origin_utc": p.bar_open_time, "confirmed_at_utc": p.confirmed_at_utc, "accepted": False, "reason": "INVALID_SIDE_OF_ENTRY"}
+                )
+                continue
+            candidates_audit.append(
+                {"price": p.price, "origin_utc": p.bar_open_time, "confirmed_at_utc": p.confirmed_at_utc, "accepted": True, "reason": "POST_BREAKOUT_RETEST_PIVOT"}
+            )
+            valid_pivs.append(p)
+
         struct_piv = valid_pivs[-1] if valid_pivs else None
         struct_px = struct_piv.price if struct_piv else None
         struct_tm = struct_piv.bar_open_time if struct_piv else None
@@ -151,10 +175,12 @@ class NasdaqORBEngine:
         dist_pts = round(abs(entry_close - sl_final), 6)
 
         audit = {
-            "basis": "ORB_STRUCTURAL_CONSERVATIVE",
+            "basis": "ORB_RETEST_EXTREME_AND_POST_BREAKOUT_PIVOT",
+            "breakout_close_utc": breakout_close_utc,
             "retest_extreme": retest_extreme,
             "structural_pivot_used": struct_px,
             "structural_pivot_time": struct_tm,
+            "candidate_pivots_evaluated": candidates_audit[-20:],
             "sl_before_margin": sl_before,
             "buffer_ticks": buf_ticks,
             "spread_added": round(spread_adj, 6),
@@ -162,8 +188,8 @@ class NasdaqORBEngine:
             "sl_final": sl_final,
             "sl_distance_pts": dist_pts,
             "sl_justification": (
-                f"Más conservador entre extremo de retesteo ({retest_extreme})"
-                + (f" y pivote M5 2+2 ({struct_px})" if struct_px is not None else " (sin pivote M5 posterior previo)")
+                f"Extremo completo de retesteo ({retest_extreme})"
+                + (f" vs pivote M5 post-breakout ({struct_px})" if struct_px is not None else " (sin pivote M5 posterior al breakout; pivotes previos excluidos)")
                 + f" + margen {round(margin_applied, 4)}"
             ),
         }
@@ -250,6 +276,7 @@ class NasdaqORBEngine:
                 l
                 for l in levels
                 if l.direction_side == "HIGH"
+                and getattr(l, "category", "SESSION") in ("DAILY", "SESSION", "M15_EQUAL_LEVELS", "ORB_EXTREME")
                 and l.status == LevelStatus.AVAILABLE
                 and l.available_from_utc <= now_utc
                 and l.price > ref_price
@@ -259,6 +286,7 @@ class NasdaqORBEngine:
             l
             for l in levels
             if l.direction_side == "LOW"
+            and getattr(l, "category", "SESSION") in ("DAILY", "SESSION", "M15_EQUAL_LEVELS", "ORB_EXTREME")
             and l.status == LevelStatus.AVAILABLE
             and l.available_from_utc <= now_utc
             and l.price < ref_price
@@ -271,23 +299,29 @@ class NasdaqORBEngine:
         now_utc: int,
         holiday_events_today: list[str] | None = None,
     ) -> OpeningRangeState:
-        """Construye y valida el Opening Range de 09:30 inclusive a 09:45 exclusive America/New_York."""
+        """Construye y valida el Opening Range (09:30-09:45 NY) adaptado a 16:00 NY, feriados y cierres anticipados."""
         orb_cfg = self.cfg["strategy_orb"]
         ny_date = datetime.fromtimestamp(now_utc, tz=UTC).astimezone(TZ_NY).date()
         op_date = ny_date.isoformat()
         start_utc, end_utc = session_window_utc(ny_date, orb_cfg["or_start_ny"], orb_cfg["or_end_ny"], TZ_NY)
-        _, entry_end_utc = session_window_utc(ny_date, orb_cfg["or_start_ny"], orb_cfg["entry_end_ny"], TZ_NY)
+        is_hol_sched, entry_end_utc, eff_close_str = resolve_orb_effective_end_utc(
+            ny_date, str(orb_cfg["entry_end_ny"]), "NAS100"
+        )
         or_id = f"NAS100:OR:{op_date}"
 
         holiday_name = us_observed_holiday(ny_date)
-        if holiday_name or (holiday_events_today and len(holiday_events_today) > 0):
+        has_hol_title = bool(
+            holiday_events_today
+            and any("holiday" in str(t).lower() or "closed" in str(t).lower() for t in holiday_events_today)
+        )
+        if holiday_name or is_hol_sched or has_hol_title:
             state = OpeningRangeState(
                 or_id=or_id,
                 symbol="NAS100",
                 operational_date=op_date,
                 start_utc=start_utc,
                 end_utc=end_utc,
-                entry_end_utc=entry_end_utc,
+                entry_end_utc=entry_end_utc or end_utc,
                 status="INVALID_HOLIDAY",
                 integrity_ok=False,
                 notes=f"Jornada no operable por feriado/fin de semana ({holiday_name or ', '.join(holiday_events_today or [])})",
@@ -372,9 +406,9 @@ class NasdaqORBEngine:
             bar_count=present,
             missing_bars=0,
             notes=(
-                f"Rango completo [{lo} - {hi}] (amplitud {round(hi - lo, 2)} pts)."
+                f"Rango completo [{lo} - {hi}] (amplitud {round(hi - lo, 2)} pts, entradas hasta cierre NY)."
                 if status == "COMPLETE"
-                else "Ventana operativa ORB finalizada (posterior a 11:00 NY)."
+                else "Ventana operativa ORB finalizada."
             ),
         )
         self.ranges_by_date[op_date] = state
@@ -408,7 +442,7 @@ class NasdaqORBEngine:
                 if b5.open_time > last_lvl_check:
                     self._update_nas100_level_lifecycle(levels, b5, tick_size)
 
-        # Expirar cualquier setup activo si terminó la ventana operativa de las 11:00 NY
+        # Expirar cualquier setup activo si terminó la ventana operativa (16:00 NY o cierre anticipado regular)
         if now_utc > or_state.entry_end_utc:
             for setup in self.active_setups.values():
                 if setup.operational_date == or_state.operational_date and setup.state in (
@@ -416,12 +450,12 @@ class NasdaqORBEngine:
                     SetupState.RETEST_DETECTED,
                     SetupState.WAITING_TRIGGER,
                 ):
-                    setup.invalid_reason = "FIN_VENTANA_ORB_1100"
+                    setup.invalid_reason = "FIN_VENTANA_ORB"
                     transitions.append(
                         self._transition(
                             setup,
                             SetupState.SETUP_EXPIRED,
-                            "Setup ORB expirado al finalizar la ventana de entradas (11:00 America/New_York).",
+                            "Setup ORB expirado al finalizar la ventana regular de entradas (16:00 NY / cierre anticipado).",
                             rejection_code=RejectionCode.CONFIRMATION_TIMEOUT.value,
                         )
                     )
@@ -433,15 +467,21 @@ class NasdaqORBEngine:
 
         m5_pivots = detect_pivots(closed_m5, left=2, right=2, as_of_utc=now_utc)
 
-        # Solo velas M5 dentro de la ventana operativa [09:45, 11:00]
+        # Velas M5 dentro de la ventana operativa [09:45, 16:00 NY o cierre regular anticipado]
         win_m5 = [b for b in closed_m5 if b.open_time >= or_state.end_utc and b.close_time <= or_state.entry_end_utc]
 
-        if self.last_m5_time == 0 and win_m5:
-            scan_m5 = win_m5[-1:]
-        else:
-            scan_m5 = [b for b in win_m5 if b.open_time > self.last_m5_time]
+        if (or_state.operational_date, "BUY") not in self.rearm_ready:
+            self.rearm_ready[(or_state.operational_date, "BUY")] = True
+        if (or_state.operational_date, "SELL") not in self.rearm_ready:
+            self.rearm_ready[(or_state.operational_date, "SELL")] = True
 
-        for idx, m5 in enumerate(win_m5):
+        if self.last_m5_time == 0 and win_m5:
+            scan_m5_set = {win_m5[-1].open_time}
+        else:
+            scan_m5_set = {b.open_time for b in win_m5 if b.open_time > self.last_m5_time}
+
+        m5_open_to_idx = {b.open_time: i for i, b in enumerate(closed_m5)}
+        for m5 in win_m5:
             # 1) Controlar invalidación por cierre M5 de regreso dentro del rango en setups activos
             for setup in self.active_setups.values():
                 if setup.operational_date != or_state.operational_date:
@@ -468,60 +508,74 @@ class NasdaqORBEngine:
                             )
                         )
 
-            # 2) Detectar nuevos rompimientos M5 (no repetir órdenes sobre el mismo rompimiento)
-            if m5 in scan_m5:
-                active_same_dir = any(
-                    s.operational_date == or_state.operational_date
-                    and s.state in (SetupState.WAITING_RETEST, SetupState.RETEST_DETECTED, SetupState.WAITING_TRIGGER)
-                    for s in self.active_setups.values()
-                )
-                if not active_same_dir:
-                    prev_m5 = win_m5[idx - 1] if idx > 0 else None
-                    direction: Side | None = None
-                    level_val = 0.0
-                    if m5.close > or_state.or_high and (prev_m5 is None or prev_m5.close <= or_state.or_high):
-                        direction = Side.BUY
-                        level_val = or_state.or_high
-                    elif m5.close < or_state.or_low and (prev_m5 is None or prev_m5.close >= or_state.or_low):
-                        direction = Side.SELL
-                        level_val = or_state.or_low
+            # Rearmar detección por lado únicamente tras cierre M5 confirmado dentro/del lado interno del rango
+            if m5.open_time in scan_m5_set:
+                if m5.close <= or_state.or_high:
+                    self.rearm_ready[(or_state.operational_date, "BUY")] = True
+                if m5.close >= or_state.or_low:
+                    self.rearm_ready[(or_state.operational_date, "SELL")] = True
 
-                    if direction is not None:
-                        bkey = (or_state.operational_date, direction.value, m5.open_time)
-                        if bkey not in self.consumed_breakout_bars:
-                            self.consumed_breakout_bars.add(bkey)
-                            setup_id = f"ORB-NAS100-{direction.value}-{m5.open_time}-{uuid.uuid4().hex[:6]}"
-                            shared_key = f"NAS100:ORB:{or_state.operational_date}:{direction.value}:{m5.open_time}"
-                            now_iso = self.clock.iso_now()
-                            setup = ORBSetup(
-                                setup_id=setup_id,
-                                symbol="NAS100",
-                                operational_date=or_state.operational_date,
-                                direction=direction,
-                                state=SetupState.SCANNING,
-                                breakout_level=level_val,
-                                or_high=or_state.or_high,
-                                or_low=or_state.or_low,
-                                breakout_bar=m5,
-                                retest_deadline_utc=min(m5.close_time + retest_win_sec, or_state.entry_end_utc),
-                                retest_start_utc=m5.close_time,
-                                shared_key=shared_key,
-                                last_processed_m5_time=m5.open_time,
-                                last_processed_m1_time=m5.close_time - 60,
-                                created_utc=now_iso,
-                                updated_utc=now_iso,
+                c_idx = m5_open_to_idx.get(m5.open_time, -1)
+                prev_m5 = closed_m5[c_idx - 1] if c_idx > 0 else None
+                direction: Side | None = None
+                level_val = 0.0
+                if (
+                    m5.close > or_state.or_high
+                    and (prev_m5 is None or prev_m5.close <= or_state.or_high)
+                    and self.rearm_ready.get((or_state.operational_date, "BUY"), True)
+                ):
+                    direction = Side.BUY
+                    level_val = or_state.or_high
+                elif (
+                    m5.close < or_state.or_low
+                    and (prev_m5 is None or prev_m5.close >= or_state.or_low)
+                    and self.rearm_ready.get((or_state.operational_date, "SELL"), True)
+                ):
+                    direction = Side.SELL
+                    level_val = or_state.or_low
+
+                if direction is not None:
+                    active_same = any(
+                        s.operational_date == or_state.operational_date
+                        and s.state in (SetupState.WAITING_RETEST, SetupState.RETEST_DETECTED, SetupState.WAITING_TRIGGER)
+                        for s in self.active_setups.values()
+                    )
+                    bkey = (or_state.operational_date, direction.value, m5.open_time)
+                    if not active_same and bkey not in self.consumed_breakout_bars:
+                        self.consumed_breakout_bars.add(bkey)
+                        self.rearm_ready[(or_state.operational_date, direction.value)] = False
+                        setup_id = f"ORB-NAS100-{direction.value}-{m5.open_time}-{uuid.uuid4().hex[:6]}"
+                        shared_key = f"NAS100:ORB:{or_state.operational_date}:{direction.value}:{m5.open_time}"
+                        now_iso = self.clock.iso_now()
+                        setup = ORBSetup(
+                            setup_id=setup_id,
+                            symbol="NAS100",
+                            operational_date=or_state.operational_date,
+                            direction=direction,
+                            state=SetupState.SCANNING,
+                            breakout_level=level_val,
+                            or_high=or_state.or_high,
+                            or_low=or_state.or_low,
+                            breakout_bar=m5,
+                            retest_deadline_utc=min(m5.close_time + retest_win_sec, or_state.entry_end_utc),
+                            retest_start_utc=m5.close_time,
+                            shared_key=shared_key,
+                            last_processed_m5_time=m5.open_time,
+                            last_processed_m1_time=m5.close_time - 60,
+                            created_utc=now_iso,
+                            updated_utc=now_iso,
+                        )
+                        transitions.append(
+                            self._transition(
+                                setup,
+                                SetupState.WAITING_RETEST,
+                                f"Rompimiento M5 {direction.value} del Opening Range ({level_val}) confirmado con cierre {m5.close}. Esperando retesteo obligatorio dentro de 15 minutos.",
+                                candles=[m5],
+                                prices={"breakout_close": m5.close, "breakout_level": level_val},
+                                decision_data={"retest_start_utc": m5.close_time, "engine_version": ENGINE_VERSION},
                             )
-                            transitions.append(
-                                self._transition(
-                                    setup,
-                                    SetupState.WAITING_RETEST,
-                                    f"Rompimiento M5 {direction.value} del Opening Range ({level_val}) confirmado con cierre {m5.close}. Esperando retesteo obligatorio dentro de 15 minutos.",
-                                    candles=[m5],
-                                    prices={"breakout_close": m5.close, "breakout_level": level_val},
-                                    decision_data={"retest_start_utc": m5.close_time, "engine_version": ENGINE_VERSION},
-                                )
-                            )
-                            self.active_setups[setup_id] = setup
+                        )
+                        self.active_setups[setup_id] = setup
 
         if win_m5:
             self.last_m5_time = max(self.last_m5_time, win_m5[-1].open_time)
@@ -589,7 +643,7 @@ class NasdaqORBEngine:
                         direction=setup.direction,
                         retest_extreme=setup.retest_extreme,
                         entry_close=m1.close,
-                        or_start_utc=or_state.start_utc,
+                        breakout_close_utc=setup.breakout_bar.close_time,
                         m5_pivots=m5_pivots,
                         trigger_close_utc=m1.close_time,
                         tick_size=tick_size,

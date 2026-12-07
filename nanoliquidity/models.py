@@ -14,7 +14,7 @@ class OperationalMode(str, Enum):
     BACKTEST = "BACKTEST"
 
 
-ENGINE_VERSION = "1.1.0"
+ENGINE_VERSION = "1.2.0"
 
 
 class ModalityId(str, Enum):
@@ -48,14 +48,21 @@ class LevelStatus(str, Enum):
 
 class RejectionCode(str, Enum):
     INVALID_LIQUIDITY_LEVEL = "INVALID_LIQUIDITY_LEVEL"
-    ALREADY_CONSUMED = "ALREADY_CONSUMED"
+    LEVEL_EXPIRED = "LEVEL_EXPIRED"
+    LEVEL_ALREADY_CONSUMED = "LEVEL_ALREADY_CONSUMED"
+    ALREADY_CONSUMED = "LEVEL_ALREADY_CONSUMED"
+    LEVEL_NOT_CONFIRMED = "LEVEL_NOT_CONFIRMED"
     CROSS_NOT_CONFIRMED = "CROSS_NOT_CONFIRMED"
     SWEEP_NOT_CONFIRMED = "SWEEP_NOT_CONFIRMED"
     RECLAIM_TIMEOUT = "RECLAIM_TIMEOUT"
+    REJECTION_WICK_TOO_SMALL = "REJECTION_WICK_TOO_SMALL"
     STRUCTURE_NOT_AVAILABLE = "STRUCTURE_NOT_AVAILABLE"
     STRUCTURE_NOT_CONFIRMED = "STRUCTURE_NOT_CONFIRMED"
     CONFIRMATION_TIMEOUT = "CONFIRMATION_TIMEOUT"
-    SWEEP_EXTREME_INVALIDATED = "SWEEP_EXTREME_INVALIDATED"
+    CONFIRMATION_NOT_VALID = "CONFIRMATION_NOT_VALID"
+    SETUP_EXTREME_INVALIDATED = "SETUP_EXTREME_INVALIDATED"
+    SWEEP_EXTREME_INVALIDATED = "SETUP_EXTREME_INVALIDATED"
+    DUPLICATE_SETUP = "DUPLICATE_SETUP"
     H1_DIRECTION_REJECTED = "H1_DIRECTION_REJECTED"
     NO_VALID_TARGET = "NO_VALID_TARGET"
     INSUFFICIENT_TARGET_SPACE = "INSUFFICIENT_TARGET_SPACE"
@@ -68,6 +75,7 @@ class RejectionCode(str, Enum):
     FEED_STALE = "FEED_STALE"
     DATA_INCOMPLETE = "DATA_INCOMPLETE"
     EXECUTION_ERROR = "EXECUTION_ERROR"
+    CORRECTIVE_RR_BREACH = "CORRECTIVE_RR_BREACH"
 
 
 class SetupState(str, Enum):
@@ -77,6 +85,7 @@ class SetupState(str, Enum):
     SCANNING = "SCANNING"
     WAITING_LIQUIDITY_SWEEP = "WAITING_LIQUIDITY_SWEEP"
     SWEEP_DETECTED = "SWEEP_DETECTED"
+    REJECTION_DETECTED = "REJECTION_DETECTED"
     WAITING_RECLAIM = "WAITING_RECLAIM"
     RECLAIM_CONFIRMED = "RECLAIM_CONFIRMED"
     WAITING_CONFIRMATION = "WAITING_CONFIRMATION"
@@ -173,7 +182,7 @@ class SymbolSpec:
 class LiquidityLevel:
     level_id: str
     symbol: str
-    level_type: str  # PDH, PDL, ASIA_HIGH, ASIA_LOW, LONDON_HIGH, LONDON_LOW, NY_HIGH, NY_LOW, PREV_RTH_HIGH, PREV_RTH_LOW, OVERNIGHT_HIGH, OVERNIGHT_LOW
+    level_type: str  # PDH, PDL, ASIA_HIGH, ..., M15_SWING_HIGH, M15_SWING_LOW, M15_EQUAL_HIGHS, M15_EQUAL_LOWS
     direction_side: str  # HIGH | LOW
     price: float
     formed_at_utc: int
@@ -189,8 +198,21 @@ class LiquidityLevel:
     invalidation_reason: str = ""
     merged_labels: list[str] = field(default_factory=list)
     associated_setups: list[str] = field(default_factory=list)
+    category: str = "SESSION"  # DAILY | SESSION | M15_STRUCTURE | M15_EQUAL_LEVELS
+    zone_low: float | None = None
+    zone_high: float | None = None
+    confirmed_at_utc: int | None = None
+    expires_at_utc: int | None = None
+    constituent_pivots: list[dict[str, Any]] = field(default_factory=list)
+    last_left_zone_at_utc: int | None = None
+
+    def effective_zone(self) -> tuple[float, float]:
+        lo = float(self.zone_low if self.zone_low is not None else self.price)
+        hi = float(self.zone_high if self.zone_high is not None else self.price)
+        return (min(lo, hi), max(lo, hi))
 
     def to_dict(self) -> dict[str, Any]:
+        zlo, zhi = self.effective_zone()
         return {
             "level_id": self.level_id,
             "symbol": self.symbol,
@@ -199,8 +221,14 @@ class LiquidityLevel:
             "price": self.price,
             "formed_at_utc": self.formed_at_utc,
             "available_from_utc": self.available_from_utc,
+            "confirmed_at_utc": self.confirmed_at_utc or self.formed_at_utc,
+            "expires_at_utc": self.expires_at_utc,
             "origin_session": self.origin_session,
             "operational_date": self.operational_date,
+            "category": self.category,
+            "zone_low": zlo,
+            "zone_high": zhi,
+            "constituent_pivots": list(self.constituent_pivots),
             "status": self.status.value,
             "reached_at_utc": self.reached_at_utc,
             "swept_at_utc": self.swept_at_utc,

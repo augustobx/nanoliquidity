@@ -189,6 +189,68 @@ def us_known_early_close_ny(day_date: date) -> dict[str, str] | None:
     return None
 
 
+def expected_operational_day_window_utc(
+    symbol: str,
+    op_date: date,
+    calendar_holidays: set[date] | None = None,
+) -> tuple[bool, int, int, int, str]:
+    """Calcula la ventana esperada (UTC) y barras M5 esperadas para una jornada operativa del broker.
+
+    Retorna: (is_holiday, open_utc, close_utc, expected_m5_bars, reason).
+    La jornada normal corre desde las 18:00 NY del día previo (incl. domingo apertura) hasta
+    17:00 NY (o 16:45/early close los viernes/vísperas conocidas).
+    """
+    if op_date.weekday() >= 5:
+        return True, 0, 0, 0, "FIN_DE_SEMANA"
+    obs_hol = us_observed_holiday(op_date)
+    if (obs_hol and obs_hol != "FIN_DE_SEMANA") or (calendar_holidays and op_date in calendar_holidays):
+        return True, 0, 0, 0, f"FERIADO ({obs_hol or 'CALENDARIO'})"
+
+    prev_cal = op_date - timedelta(days=1)
+    # Domingo si op_date es lunes -> apertura 18:00 NY del domingo; martes..viernes -> 18:00 NY día previo
+    open_dt = datetime.combine(prev_cal, time(18, 0), tzinfo=TZ_NY)
+    early_map = us_known_early_close_ny(op_date)
+    if early_map and symbol in early_map:
+        hh, mm = (int(x) for x in early_map[symbol].split(":"))
+        close_dt = datetime.combine(op_date, time(hh, mm), tzinfo=TZ_NY)
+        rsn = f"CIERRE_ANTICIPADO ({early_map[symbol]} NY)"
+    elif op_date.weekday() == 4:
+        close_dt = datetime.combine(op_date, time(16, 45), tzinfo=TZ_NY)
+        rsn = "JORNADA_VIERNES"
+    else:
+        close_dt = datetime.combine(op_date, time(17, 0), tzinfo=TZ_NY)
+        rsn = "JORNADA_NORMAL"
+
+    o_u = int(open_dt.astimezone(UTC).timestamp())
+    c_u = int(close_dt.astimezone(UTC).timestamp())
+    expected_m5 = max(0, (c_u - o_u) // 300)
+    return False, o_u, c_u, expected_m5, rsn
+
+
+def resolve_orb_effective_end_utc(
+    op_date: date,
+    configured_end_ny: str = "16:00",
+    symbol: str = "NAS100",
+    calendar_holidays: set[date] | None = None,
+) -> tuple[bool, int, str]:
+    """Determina el cierre efectivo de la ventana ORB de NAS100 adaptado a 16:00 NY, feriados y cierres anticipados."""
+    obs_hol = us_observed_holiday(op_date)
+    if op_date.weekday() >= 5 or (obs_hol and obs_hol != "FIN_DE_SEMANA") or (calendar_holidays and op_date in calendar_holidays):
+        return True, 0, f"FERIADO ({obs_hol or 'FIN_DE_SEMANA/CALENDARIO'})"
+
+    hh, mm = (int(x) for x in configured_end_ny.split(":"))
+    target_close_str = configured_end_ny
+    early_map = us_known_early_close_ny(op_date)
+    if early_map and symbol in early_map:
+        eh, em = (int(x) for x in early_map[symbol].split(":"))
+        if eh * 60 + em < hh * 60 + mm:
+            hh, mm = eh, em
+            target_close_str = early_map[symbol]
+
+    end_dt = datetime.combine(op_date, time(hh, mm), tzinfo=TZ_NY)
+    return False, int(end_dt.astimezone(UTC).timestamp()), target_close_str
+
+
 def is_xauusd_active_session_session_name(ts_utc: int) -> str:
     """Clasifica la sesión principal de una operación para analítica por horario."""
     dt_ny = datetime.fromtimestamp(ts_utc, tz=UTC).astimezone(TZ_NY)

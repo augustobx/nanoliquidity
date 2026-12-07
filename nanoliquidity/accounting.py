@@ -8,7 +8,7 @@ from typing import Any
 
 from .db import Database
 from .models import CloseReason, ModalityId, QuoteTick
-from .time_utils import TZ_ARG, UTC, arg_date_bounds, arg_day_bounds
+from .time_utils import TZ_ARG, TZ_NY, UTC, arg_date_bounds, arg_day_bounds
 
 
 def resolve_period_bounds(
@@ -586,8 +586,12 @@ class AccountingService:
     @staticmethod
     def infer_rejection_code(reason: str, explicit_code: str = "") -> str:
         if explicit_code:
-            return explicit_code
+            return "LEVEL_ALREADY_CONSUMED" if explicit_code == "ALREADY_CONSUMED" else explicit_code
         txt = (reason or "").lower()
+        if "mecha" in txt:
+            return "REJECTION_WICK_TOO_SMALL"
+        if "nivel venc" in txt or "expiró" in txt and "nivel" in txt:
+            return "LEVEL_EXPIRED"
         if "no hay" in txt or "sin nivel objetivo" in txt:
             return "NO_VALID_TARGET"
         if "rr neto" in txt or "inferior a 4" in txt:
@@ -598,9 +602,9 @@ class AccountingService:
             return "H1_DIRECTION_REJECTED"
         if "recuperación" in txt or "reclaim" in txt:
             return "RECLAIM_TIMEOUT"
-        if "extremo del barrido" in txt:
-            return "SWEEP_EXTREME_INVALIDATED"
-        if "ventana de 15" in txt or "retes" in txt or "expirado" in txt or "mss" in txt:
+        if "extremo del barrido" in txt or "extremo estructural" in txt:
+            return "SETUP_EXTREME_INVALIDATED"
+        if "ventana de 15" in txt or "retes" in txt or "expirado" in txt or "confirmación" in txt or "mss" in txt:
             return "CONFIRMATION_TIMEOUT"
         if "spread" in txt:
             return "SPREAD_TOO_HIGH"
@@ -614,28 +618,108 @@ class AccountingService:
             return "MARKET_CLOSED"
         if "stale" in txt or "antig" in txt or "feed" in txt:
             return "FEED_STALE"
+        if "incomplet" in txt or "sin datos" in txt:
+            return "DATA_INCOMPLETE"
         return "EXECUTION_ERROR"
+
+    @staticmethod
+    def compute_extended_breakdowns(
+        positions: list[dict[str, Any]],
+        setups: list[dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Genera desgloses estadísticos V1.2 por setup_type, dirección, nivel, hora NY, día, contexto, duración y distancia SL."""
+        import json
+
+        setup_by_id = {str(s["setup_id"]): s for s in (setups or []) if s.get("setup_id")}
+        closed = [p for p in positions if str(p.get("status") or "CLOSED") == "CLOSED"]
+
+        def _summarize_bucket(rows: list[dict[str, Any]], setups_n: int | None = None) -> dict[str, Any]:
+            m = AccountingService.compute_metrics(rows)
+            mfe_vals = [float(r["mfe_r"]) for r in rows if r.get("mfe_r") is not None]
+            mae_vals = [float(r["mae_r"]) for r in rows if r.get("mae_r") is not None]
+            n = len(rows)
+            m["mfe_r_mean"] = round(sum(mfe_vals) / len(mfe_vals), 3) if mfe_vals else None
+            m["mae_r_mean"] = round(sum(mae_vals) / len(mae_vals), 3) if mae_vals else None
+            m["sample_size"] = n
+            m["unique_setups"] = setups_n if setups_n is not None else len({str(r.get("setup_id") or r.get("position_id")) for r in rows})
+            m["sample_sufficient"] = n >= 10
+            m["sample_note"] = "" if n >= 10 else "Muestra < 10 operaciones: no concluir superioridad estadística"
+            return m
+
+        buckets: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+        for p in closed:
+            sid = str(p.get("setup_id") or "")
+            st = setup_by_id.get(sid) or {}
+            snap_raw = p.get("context_snapshot_json") or "{}"
+            try:
+                snap = json.loads(snap_raw) if isinstance(snap_raw, str) else dict(snap_raw)
+            except Exception:
+                snap = {}
+
+            stype = str(p.get("setup_type") or snap.get("setup_type") or st.get("setup_type") or st.get("setup_family") or "SIN_CLASIFICAR")
+            buckets["by_setup_type"][stype].append(p)
+            buckets["by_direction"][str(p.get("direction") or "")].append(p)
+            buckets["by_symbol"][str(p.get("symbol") or "")].append(p)
+            buckets["by_modality"][str(p.get("modality") or "")].append(p)
+            ltype = str(snap.get("source_level_type") or st.get("source_level_type") or "DESCONOCIDO")
+            buckets["by_liquidity_type"][ltype].append(p)
+            buckets["by_session"][str(p.get("session_name") or "OTRA")].append(p)
+            h1_b = str(snap.get("h1_bias") or st.get("h1_bias") or "NO_REGISTRADO")
+            buckets["by_h1_bias"][h1_b].append(p)
+            m15_b = str(snap.get("m15_bias") or "NO_REGISTRADO")
+            buckets["by_m15_bias"][m15_b].append(p)
+
+            ot = int(p.get("open_time_utc") or 0)
+            if ot > 0:
+                dt_ny = datetime.fromtimestamp(ot, tz=UTC).astimezone(TZ_NY)
+                buckets["by_entry_hour_ny"][f"{dt_ny.hour:02d}:00 NY"].append(p)
+                buckets["by_weekday"][dt_ny.strftime("%A")].append(p)
+
+            dur_s = int(p.get("duration_seconds") or 0)
+            dur_lbl = "< 1 min" if dur_s < 60 else ("1-15 min" if dur_s < 900 else ("15-60 min" if dur_s < 3600 else "> 60 min"))
+            buckets["by_duration"][dur_lbl].append(p)
+
+            ep = p.get("entry_price")
+            slp = p.get("sl_initial")
+            if ep is not None and slp is not None:
+                dist = abs(float(ep) - float(slp))
+                sym = str(p.get("symbol") or "")
+                if sym == "XAUUSD":
+                    sl_lbl = "< 2 USD" if dist < 2.0 else ("2-5 USD" if dist < 5.0 else "> 5 USD")
+                else:
+                    sl_lbl = "< 20 pts" if dist < 20.0 else ("20-50 pts" if dist < 50.0 else "> 50 pts")
+                buckets["by_sl_distance"][sl_lbl].append(p)
+
+        return {
+            dim: {k: _summarize_bucket(rows) for k, rows in sorted(groups.items())}
+            for dim, groups in buckets.items()
+        }
 
     @classmethod
     def compute_funnel_report(
         cls,
         db: Database,
         *,
-        engine_version: str = "1.1.0",
+        engine_version: str = "1.2.0",
         filters: dict[str, Any] | None = None,
+        active_start_utc: int | None = None,
     ) -> dict[str, Any]:
-        """Construye embudo estratégico dual (setups únicos y eventos) + distribución de rechazos filtrable."""
+        """Construye embudo estratégico dual (setups únicos y eventos) separado por oro/NASDAQ y calentamiento."""
         flt = filters or {}
         f_sym = str(flt.get("symbol") or "").strip().upper()
         f_mod = str(flt.get("modality") or "").strip()
         f_dir = str(flt.get("direction") or "").strip().upper()
         f_ses = str(flt.get("session") or "").strip()
         f_lvl = str(flt.get("liquidity_type") or "").strip().upper()
+        f_stype = str(flt.get("setup_type") or "").strip().upper()
         f_rej = str(flt.get("rejection_code") or "").strip().upper()
         f_from = str(flt.get("from_date") or "").strip()
         f_to = str(flt.get("to_date") or "").strip()
+        include_warmup = str(flt.get("include_warmup") or "").lower() in ("1", "true", "yes")
 
         def _date_ok_ts(ts_utc: int | None, iso_str: str | None) -> bool:
+            if active_start_utc is not None and not include_warmup and ts_utc is not None and ts_utc > 0 and ts_utc < active_start_utc:
+                return False
             if not f_from and not f_to:
                 return True
             d_arg = ""
@@ -643,7 +727,10 @@ class AccountingService:
                 d_arg = datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(TZ_ARG).date().isoformat()
             elif iso_str:
                 try:
-                    d_arg = datetime.fromisoformat(str(iso_str)).astimezone(TZ_ARG).date().isoformat()
+                    dt_parsed = datetime.fromisoformat(str(iso_str))
+                    if active_start_utc is not None and not include_warmup and int(dt_parsed.timestamp()) < active_start_utc:
+                        return False
+                    d_arg = dt_parsed.astimezone(TZ_ARG).date().isoformat()
                 except Exception:
                     return True
             if not d_arg:
@@ -660,13 +747,9 @@ class AccountingService:
         signals = db.query_all("SELECT * FROM signals ORDER BY rowid ASC")
         attempts = db.query_all("SELECT * FROM execution_attempts ORDER BY rowid ASC")
         positions = db.query_all("SELECT * FROM positions")
+        ors = db.query_all("SELECT * FROM opening_ranges")
 
         setup_by_id = {str(s["setup_id"]): s for s in setups}
-        pos_by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for p in positions:
-            if p.get("setup_id"):
-                pos_by_setup[str(p["setup_id"])].append(p)
-
         sig_by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for sg in signals:
             sig_by_setup[str(sg["setup_id"])].append(sg)
@@ -677,6 +760,9 @@ class AccountingService:
             if f_dir and str(s.get("direction") or "").upper() != f_dir:
                 return False
             if f_lvl and f_lvl not in str(s.get("source_level_type") or "").upper():
+                return False
+            st_val = str(s.get("setup_type") or s.get("setup_family") or "").upper()
+            if f_stype and st_val != f_stype:
                 return False
             s_ts = s.get("sweep_bar_time") or s.get("mss_bar_time") or s.get("trigger_bar_time")
             if not _date_ok_ts(int(s_ts) if s_ts else None, s.get("created_utc")):
@@ -698,7 +784,6 @@ class AccountingService:
         filtered_setups = [s for s in setups if _setup_matches(s)]
         filtered_setup_ids = {str(s["setup_id"]) for s in filtered_setups}
 
-        # Niveles filtrados
         filtered_levels = [
             l
             for l in levels
@@ -717,6 +802,8 @@ class AccountingService:
                 continue
             if f_ses and f_ses.lower() not in str(g.get("session_name") or "").lower():
                 continue
+            if f_stype and str(g.get("setup_type") or "").upper() != f_stype:
+                continue
             if not _date_ok_ts(None, g.get("ts_utc")):
                 continue
             if f_rej:
@@ -732,7 +819,7 @@ class AccountingService:
             and (not f_mod or str(a.get("modality") or "") == f_mod)
             and (not f_dir or str(a.get("direction") or "").upper() == f_dir)
             and _date_ok_ts(None, a.get("ts_utc"))
-            and (not filtered_setup_ids or str(a.get("setup_id")) in filtered_setup_ids or not f_lvl)
+            and (str(a.get("setup_id")) in filtered_setup_ids or (not f_lvl and not f_stype))
         ]
 
         filtered_positions = [
@@ -742,16 +829,17 @@ class AccountingService:
             and (not f_mod or str(p.get("modality") or "") == f_mod)
             and (not f_dir or str(p.get("direction") or "").upper() == f_dir)
             and (not f_ses or f_ses.lower() in str(p.get("session_name") or "").lower())
+            and (not f_stype or str(p.get("setup_type") or "").upper() == f_stype)
             and _date_ok_ts(p.get("open_time_utc"), None)
         ]
 
-        # Conteo por estado alcanzado en setups únicos
         tr_by_setup: dict[str, set[str]] = defaultdict(set)
         for t in transitions:
             if str(t.get("setup_id")) in filtered_setup_ids:
                 tr_by_setup[str(t["setup_id"])].add(str(t.get("to_state") or ""))
 
-        unique_sweeps = sum(1 for sid in filtered_setup_ids if "SWEEP_DETECTED" in tr_by_setup[sid] or setup_by_id[sid].get("sweep_bar_time"))
+        unique_sweeps = sum(1 for sid in filtered_setup_ids if "SWEEP_DETECTED" in tr_by_setup[sid] or (setup_by_id[sid].get("engine_type") == "MOTOR_A_LIQUIDITY" and str(setup_by_id[sid].get("setup_type") or "") != "LIQUIDITY_REJECTION" and setup_by_id[sid].get("sweep_bar_time")))
+        unique_rejections = sum(1 for sid in filtered_setup_ids if "REJECTION_DETECTED" in tr_by_setup[sid] or str(setup_by_id[sid].get("setup_type") or "") == "LIQUIDITY_REJECTION")
         unique_reclaims = sum(1 for sid in filtered_setup_ids if "RECLAIM_CONFIRMED" in tr_by_setup[sid] or setup_by_id[sid].get("reclaim_bar_time"))
         unique_confirms = sum(
             1
@@ -760,6 +848,7 @@ class AccountingService:
             or setup_by_id[sid].get("trigger_bar_time")
         )
         unique_orb_breaks = sum(1 for sid in filtered_setup_ids if setup_by_id[sid].get("engine_type") == "MOTOR_B_ORB")
+        unique_orb_retests = sum(1 for sid in filtered_setup_ids if setup_by_id[sid].get("engine_type") == "MOTOR_B_ORB" and ("RETEST_DETECTED" in tr_by_setup[sid] or "WAITING_TRIGGER" in tr_by_setup[sid] or "VALIDATING_TRADE" in tr_by_setup[sid]))
 
         accepted_sigs = [g for g in filtered_signals if int(g.get("accepted") or 0) == 1]
         rejected_sigs = [g for g in filtered_signals if int(g.get("accepted") or 0) == 0]
@@ -767,15 +856,23 @@ class AccountingService:
         filled_attempts = [a for a in filtered_attempts if str(a.get("state") or "") in ("FILLED", "FILLED_AND_CLOSED")]
         closed_pos = [p for p in filtered_positions if str(p.get("status") or "") == "CLOSED"]
         win_pos = [p for p in closed_pos if float(p.get("net_pnl") or 0.0) > 1e-6]
+        tp_pos = [p for p in closed_pos if str(p.get("close_reason") or "") == CloseReason.TP.value]
+        sl_pos = [p for p in closed_pos if str(p.get("close_reason") or "") == CloseReason.SL.value]
 
-        # Distribución detallada de códigos de rechazo (pre-señal en setups + validaciones en signals + intentos fallidos)
+        valid_or_days = sum(1 for r in ors if int(r.get("integrity_ok") or 0) == 1 and _date_ok_ts(r.get("start_utc"), None))
+
+        # Distribución de rechazos deduplicada por setup/evento
         rej_counts: dict[str, int] = defaultdict(int)
         rej_sources: dict[str, dict[str, int]] = defaultdict(lambda: {"setups": 0, "signals": 0, "execution": 0})
+        seen_setup_rej: set[tuple[str, str]] = set()
         for s in filtered_setups:
             if s.get("state") in ("SETUP_INVALIDATED", "SETUP_EXPIRED"):
                 code = cls.infer_rejection_code(str(s.get("reason") or ""), str(s.get("rejection_code") or ""))
-                rej_counts[code] += 1
-                rej_sources[code]["setups"] += 1
+                rk = (str(s["setup_id"]), code)
+                if rk not in seen_setup_rej:
+                    seen_setup_rej.add(rk)
+                    rej_counts[code] += 1
+                    rej_sources[code]["setups"] += 1
         for g in rejected_sigs:
             code = cls.infer_rejection_code(str(g.get("decision_reason") or ""), str(g.get("rejection_code") or ""))
             rej_counts[code] += 1
@@ -799,6 +896,7 @@ class AccountingService:
 
         return {
             "engine_version": engine_version,
+            "warmup_excluded": bool(active_start_utc is not None and not include_warmup),
             "filters_applied": flt,
             "levels_summary": {
                 "total": len(filtered_levels),
@@ -808,9 +906,29 @@ class AccountingService:
                 "consumed": sum(1 for l in filtered_levels if l.get("status") == "CONSUMED"),
                 "invalidated": sum(1 for l in filtered_levels if l.get("status") in ("INVALIDATED", "EXPIRED")),
             },
+            "gold_funnel": {
+                "levels_available": sum(1 for l in filtered_levels if str(l.get("symbol")) == "XAUUSD"),
+                "sweeps_detected": unique_sweeps,
+                "rejections_detected": unique_rejections,
+                "reclaims_confirmed": unique_reclaims,
+                "confirmations_m1": sum(1 for sid in filtered_setup_ids if setup_by_id[sid].get("engine_type") == "MOTOR_A_LIQUIDITY" and (setup_by_id[sid].get("trigger_bar_time") or "CONFIRMATION_DETECTED" in tr_by_setup[sid])),
+                "trades_closed": sum(1 for p in closed_pos if str(p.get("symbol")) == "XAUUSD"),
+                "tp": sum(1 for p in tp_pos if str(p.get("symbol")) == "XAUUSD"),
+                "sl": sum(1 for p in sl_pos if str(p.get("symbol")) == "XAUUSD"),
+            },
+            "nasdaq_funnel": {
+                "valid_or_days": valid_or_days,
+                "orb_breakouts": unique_orb_breaks,
+                "retests_detected": unique_orb_retests,
+                "confirmations": sum(1 for sid in filtered_setup_ids if setup_by_id[sid].get("engine_type") == "MOTOR_B_ORB" and setup_by_id[sid].get("trigger_bar_time")),
+                "trades_closed": sum(1 for p in closed_pos if str(p.get("symbol")) == "NAS100"),
+                "tp": sum(1 for p in tp_pos if str(p.get("symbol")) == "NAS100"),
+                "sl": sum(1 for p in sl_pos if str(p.get("symbol")) == "NAS100"),
+            },
             "unique_setups_funnel": {
                 "setups_total": len(filtered_setups),
                 "gold_sweeps_detected": unique_sweeps,
+                "gold_rejections_detected": unique_rejections,
                 "gold_reclaims_confirmed": unique_reclaims,
                 "orb_breakouts_detected": unique_orb_breaks,
                 "structural_confirmations": unique_confirms,
@@ -835,6 +953,8 @@ class AccountingService:
                     "setup_id": s["setup_id"],
                     "symbol": s["symbol"],
                     "modality": s["modality"],
+                    "setup_type": s.get("setup_type") or s.get("setup_family") or "",
+                    "wick_ratio": s.get("wick_ratio"),
                     "direction": s.get("direction"),
                     "state": s.get("state"),
                     "source_level_type": s.get("source_level_type"),

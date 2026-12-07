@@ -136,23 +136,26 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("predictable_swap_days debe ser entero >= 0.")
 
     sl = cfg.get("strategy_liquidity") or {}
-    if sl.get("reclaim_max_m5_bars") != 3 or sl.get("retest_window_minutes") != 15:
-        raise ConfigError("Las ventanas estratégicas de Motor A (3 velas M5, 15 min) no deben alterarse.")
-    if sl.get("confirmation_window_minutes", 15) != 15:
-        raise ConfigError("confirmation_window_minutes debe ser 15.")
+    if sl.get("reclaim_max_m1_bars", 3) != 3 or sl.get("confirmation_max_m1_bars", 3) != 3:
+        raise ConfigError("Las ventanas de confirmación M1 de Motor A (3 velas M1 recuperación / confirmación) deben ser 3.")
+    wick_min = sl.get("rejection_min_wick_ratio", 0.50)
+    if not _is_finite_number(wick_min) or not (0.0 < wick_min < 1.0):
+        raise ConfigError("rejection_min_wick_ratio debe estar en (0, 1).")
+    if type(sl.get("m15_level_ttl_hours", 24)) is not int or sl.get("m15_level_ttl_hours", 24) < 1:
+        raise ConfigError("m15_level_ttl_hours debe ser entero >= 1.")
     if (
         sl.get("h1_pivot_left") != 2
         or sl.get("h1_pivot_right") != 2
+        or sl.get("m15_pivot_left", 2) != 2
+        or sl.get("m15_pivot_right", 2) != 2
         or sl.get("m5_pivot_left") != 2
         or sl.get("m5_pivot_right") != 2
-        or sl.get("m1_pivot_left", 2) != 2
-        or sl.get("m1_pivot_right", 2) != 2
     ):
         raise ConfigError("Los pivotes estructurales requieren exactamente 2 velas a izquierda y 2 a derecha.")
 
     orb = cfg.get("strategy_orb") or {}
-    if orb.get("or_start_ny") != "09:30" or orb.get("or_end_ny") != "09:45" or orb.get("entry_end_ny") != "11:00":
-        raise ConfigError("Horarios de ORB obligatorios: 09:30-09:45 apertura, 11:00 fin ventana NY.")
+    if orb.get("or_start_ny") != "09:30" or orb.get("or_end_ny") != "09:45" or orb.get("entry_end_ny") != "16:00":
+        raise ConfigError("Horarios de ORB obligatorios en V1.2: 09:30-09:45 apertura, 16:00 fin ventana NY (adaptado a cierre anticipado).")
 
     news = cfg.get("news") or {}
     if type(news.get("block_before_minutes")) is not int or news["block_before_minutes"] < 15:

@@ -84,32 +84,16 @@ def test_engine_e2e_monitor_only_then_demo_orders_and_restart_reconciliation(tem
     _seed_calendar_ok(eng, gw.now_utc)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Agregar barrido + reclaim M5 en XAUUSD
-    b_sweep = make_bar("XAUUSD", "M5", t_now - 3 * 300, 3700.5, 3701.2, 3698.5, 3700.8)  # sweep PDL 3700.0 + reclaim
-    m5_bars.append(b_sweep)
-
-    gw.now_utc = b_sweep.close_time
-    for k in range(5):
-        m1_bars.append(make_bar("XAUUSD", "M1", b_sweep.open_time + k * 60, 3700.2, 3701.0, 3699.5, 3700.6))
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3700.7, 3700.8)
+    # Flujo V1.2 en M1: barrido PDL 3700.0 + reclaim M1 + confirmación direccional M1 en MONITOR_ONLY -> 0 órdenes
+    t_sw = t_now - 3 * 300
+    m1_bars.append(make_bar("XAUUSD", "M1", t_sw, 3700.6, 3701.0, 3698.5, 3699.8))
+    m1_bars.append(make_bar("XAUUSD", "M1", t_sw + 60, 3699.8, 3702.5, 3699.2, 3701.4))
+    gw.now_utc = t_sw + 120
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.3, 3701.4)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Velas M1 después del reclaim formando pivote HIGH 2+2 (3702.5) y rompiendo al cierre 6 en MONITOR_ONLY -> 0 órdenes
-    for k, px in enumerate([
-        (3700.8, 3701.4, 3700.6, 3701.2),
-        (3701.2, 3701.9, 3701.0, 3701.7),
-        (3701.7, 3702.5, 3701.5, 3702.0),
-        (3702.0, 3702.2, 3701.2, 3701.4),
-        (3701.4, 3701.9, 3701.1, 3701.7),
-    ]):
-        m1_bars.append(make_bar("XAUUSD", "M1", b_sweep.close_time + k * 60, *px))
-    gw.now_utc = b_sweep.close_time + 5 * 60
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.6, 3701.7)
-    gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27074.5, 27075.0)
-    eng.run_once(now_utc=gw.now_utc)
-
-    m1_trig = make_bar("XAUUSD", "M1", b_sweep.close_time + 5 * 60, 3701.7, 3703.4, 3701.6, 3703.2)
+    m1_trig = make_bar("XAUUSD", "M1", t_sw + 120, 3701.4, 3703.4, 3701.2, 3703.2)
     m1_bars.append(m1_trig)
     gw.now_utc = m1_trig.close_time
     gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3703.1, 3703.2)
@@ -260,29 +244,30 @@ def test_engine_e2e_three_positions_live_demo_orders(temp_env):
     _seed_calendar_ok(eng, gw.now_utc)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Vela M5 09:45-09:50: XAU barre PDL+reclaim, NAS rompe ORH (27110 > 27100)
-    b_x_sw = make_bar("XAUUSD", "M5", or_start + 15 * 60, 3700.5, 3701.0, 3698.5, 3700.8)
+    # Vela M5 09:45-09:50: NAS rompe ORH (27110 > 27100), XAU mantiene precio previo sobre PDL 3700
+    b_x_sw = make_bar("XAUUSD", "M5", or_start + 15 * 60, 3701.0, 3702.0, 3700.4, 3701.2)
     b_n_bo = make_bar("NAS100", "M5", or_start + 15 * 60, 27090.0, 27112.0, 27088.0, 27110.0)
     m5_xau.append(b_x_sw)
     m5_nas.append(b_n_bo)
     for k in range(5):
-        m1_xau.append(make_bar("XAUUSD", "M1", b_x_sw.open_time + k * 60, 3700.2, 3701.0, 3699.5, 3700.6))
+        m1_xau.append(make_bar("XAUUSD", "M1", b_x_sw.open_time + k * 60, 3701.0, 3702.0, 3700.4, 3701.2))
         m1_nas.append(make_bar("NAS100", "M1", b_n_bo.open_time + k * 60, 27095.0, 27112.0, 27090.0, 27110.0))
     gw.now_utc = b_x_sw.close_time
-    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3700.7, 3700.8)
+    gw.ticks["XAUUSD"] = QuoteTick("XAUUSD", gw.now_utc, gw.now_utc * 1000, 3701.1, 3701.2)
     gw.ticks["NAS100"] = QuoteTick("NAS100", gw.now_utc, gw.now_utc * 1000, 27109.5, 27110.0)
     eng.run_once(now_utc=gw.now_utc)
 
-    # Vela M5 09:50-09:55: XAU desarrolla pivote M1 (2+2 en 3702.5) tras reclaim y NAS inicia pullback al rango
-    m5_xau.append(make_bar("XAUUSD", "M5", b_x_sw.close_time, 3700.8, 3702.6, 3700.5, 3701.7))
+    # Vela M5 09:50-09:55: XAU barre PDL 3700.0 en M1 y recupera; NAS inicia pullback
+    m5_xau.append(make_bar("XAUUSD", "M5", b_x_sw.close_time, 3701.0, 3702.5, 3698.5, 3701.5))
     m5_nas.append(make_bar("NAS100", "M5", b_x_sw.close_time, 27108.0, 27111.0, 27104.0, 27106.0))
-    for k, px in enumerate([
-        (3700.8, 3701.4, 3700.6, 3701.2),
-        (3701.2, 3701.9, 3701.0, 3701.7),
-        (3701.7, 3702.5, 3701.5, 3702.0),
-        (3702.0, 3702.2, 3701.2, 3701.4),
-        (3701.4, 3701.9, 3701.1, 3701.7),
-    ]):
+    xau_v12 = [
+        (3701.0, 3701.5, 3700.5, 3700.8),
+        (3700.8, 3701.0, 3700.4, 3700.6),
+        (3700.6, 3701.0, 3698.5, 3699.8),  # M1 Sweep PDL 3700.0
+        (3699.8, 3702.5, 3699.2, 3701.4),  # M1 Reclaim
+        (3701.4, 3702.4, 3701.0, 3701.7),  # Siguiente vela no rompe aún 3702.5
+    ]
+    for k, px in enumerate(xau_v12):
         m1_xau.append(make_bar("XAUUSD", "M1", b_x_sw.close_time + k * 60, *px))
         m1_nas.append(make_bar("NAS100", "M1", b_x_sw.close_time + k * 60, 27108.0, 27111.0, 27104.0, 27106.0))
     gw.now_utc = b_x_sw.close_time + 300
