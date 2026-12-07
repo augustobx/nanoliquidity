@@ -1,0 +1,32 @@
+name: NanoLiquidity regression tests
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt numpy pandas pyarrow matplotlib scipy
+      - name: Check dashboard syntax
+        run: |
+          node --check static/js/app.js
+          node --check static/js/charts.js
+      - name: Compile Python sources
+        run: python -m compileall -q nanoliquidity tests
+      - name: Run regression suite (synthetic, no live orders)
+        run: python -m pytest -q
