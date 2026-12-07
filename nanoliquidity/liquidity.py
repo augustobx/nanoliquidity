@@ -42,6 +42,49 @@ SESSION_LEVEL_PREFIX = {
 }
 
 
+def advance_smc_liquidity_after_bar(
+    levels: list[LiquidityLevel], bar: Bar, tick_size: float,
+) -> None:
+    """Update observed liquidity after the strategy has evaluated this closed M5 bar.
+
+    A touch alone is not a sweep. A penetrating wick spends the liquidity;
+    a close through the outer boundary consumes it. Never update a zone before
+    its availability or revive a terminal state. This is not an ORB decision.
+    """
+    if bar.timeframe != "M5" or tick_size <= 0:
+        return
+    for lv in levels:
+        if lv.symbol != bar.symbol or lv.available_from_utc > bar.open_time:
+            continue
+        if lv.status not in (LevelStatus.AVAILABLE, LevelStatus.TOUCHED, LevelStatus.REACHED, LevelStatus.SWEPT):
+            continue
+        if lv.expires_at_utc is not None and bar.close_time >= lv.expires_at_utc:
+            lv.status = LevelStatus.EXPIRED
+            lv.expired_at_utc = lv.expires_at_utc
+            continue
+        lo, hi = lv.effective_zone()
+        if lv.direction_side == "HIGH":
+            touched = bar.high >= lo - 1e-12
+            swept = bar.high >= hi + tick_size - 1e-12
+            consumed = bar.close >= hi + tick_size - 1e-12
+        elif lv.direction_side == "LOW":
+            touched = bar.low <= hi + 1e-12
+            swept = bar.low <= lo - tick_size + 1e-12
+            consumed = bar.close <= lo - tick_size + 1e-12
+        else:
+            continue
+        if consumed:
+            lv.status = LevelStatus.CONSUMED
+            lv.consumed_at_utc = lv.consumed_at_utc or bar.close_time
+            lv.invalidation_reason = "CONSUMED_BY_M5_CLOSE"
+        elif swept:
+            lv.status = LevelStatus.SWEPT
+            lv.swept_at_utc = lv.swept_at_utc or bar.close_time
+        elif touched and lv.status == LevelStatus.AVAILABLE:
+            lv.status = LevelStatus.TOUCHED
+            lv.reached_at_utc = lv.reached_at_utc or bar.close_time
+
+
 @dataclass
 class SweepEvidence:
     is_cross: bool
