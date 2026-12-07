@@ -518,41 +518,50 @@ class NanoLiquidityEngine:
                 self._persist_pivots("NAS100", "M15", detect_pivots(nas_m15, 2, 2, now_ts)[-20:])
                 self._last_persisted_bar[("NAS100", "M15")] = nas_m15_close
 
-            nas_spread_px = (nas_feed.quote.ask - nas_feed.quote.bid) if nas_feed.quote is not None else 0.0
-            or_state, orb_signals, orb_trs = self.orb_engine.process_closed_bars(
-                nas_m5,
-                nas_m1,
-                nas_levels,
-                nas_feed.spec.trade_tick_size,
-                now_ts,
-                holiday_titles,
-                observed_spread_px=nas_spread_px,
-            )
-            or_sig = f"{or_state.or_id}:{or_state.status}:{or_state.bar_count}"
-            if or_sig != self._last_or_status_persisted:
-                self._persist_opening_range(or_state)
-                self._last_or_status_persisted = or_sig
-            if orb_trs:
-                self._persist_orb_setups_and_transitions(orb_trs)
-
-            for sig in orb_signals:
-                self._handle_orb_signal(
-                    sig=sig,
-                    nas_feed=nas_feed,
-                    nas_levels=nas_levels,
-                    acct=acct,
-                    lock_reason=lock_reason,
-                    effective_paused=effective_paused,
-                    news_block=news_block,
-                    wc_block=weekly_statuses["NAS100"].block_new_entries,
-                    wc_reason=weekly_statuses["NAS100"].reason,
-                    now_ts=now_ts,
+            orb_mod = ModalityId.NASDAQ_OPENING_RANGE.value
+            if self.cfg["modalities"][orb_mod]["enabled"]:
+                nas_spread_px = (nas_feed.quote.ask - nas_feed.quote.bid) if nas_feed.quote is not None else 0.0
+                or_state, orb_signals, orb_trs = self.orb_engine.process_closed_bars(
+                    nas_m5,
+                    nas_m1,
+                    nas_levels,
+                    nas_feed.spec.trade_tick_size,
+                    now_ts,
+                    holiday_titles,
+                    observed_spread_px=nas_spread_px,
                 )
+                or_sig = f"{or_state.or_id}:{or_state.status}:{or_state.bar_count}"
+                if or_sig != self._last_or_status_persisted:
+                    self._persist_opening_range(or_state)
+                    self._last_or_status_persisted = or_sig
+                if orb_trs:
+                    self._persist_orb_setups_and_transitions(orb_trs)
 
-            if not self.clock.is_virtual or self._cycle_count % 60 == 0 or orb_trs or orb_signals:
-                modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._build_orb_live_view(
-                    nas_feed, nas_levels, or_state, news_block, weekly_statuses["NAS100"], budget_snap, now_ts
-                )
+                for sig in orb_signals:
+                    self._handle_orb_signal(
+                        sig=sig,
+                        nas_feed=nas_feed,
+                        nas_levels=nas_levels,
+                        acct=acct,
+                        lock_reason=lock_reason,
+                        effective_paused=effective_paused,
+                        news_block=news_block,
+                        wc_block=weekly_statuses["NAS100"].block_new_entries,
+                        wc_reason=weekly_statuses["NAS100"].reason,
+                        now_ts=now_ts,
+                    )
+
+                if not self.clock.is_virtual or self._cycle_count % 60 == 0 or orb_trs or orb_signals:
+                    modality_live[ModalityId.NASDAQ_OPENING_RANGE.value] = self._build_orb_live_view(
+                        nas_feed, nas_levels, or_state, news_block, weekly_statuses["NAS100"], budget_snap, now_ts
+                    )
+            else:
+                modality_live[orb_mod] = {
+                    "modality": orb_mod, "enabled": False, "symbol": "NAS100",
+                    "state": SetupState.PAUSED.value,
+                    "narrative": "Modalidad deshabilitada desde configuración.",
+                    "relevant_levels": [], "current_setup": None,
+                }
             if any(m in self.cfg["modalities"] for m in (ModalityId.NAS100_SMC_REVERSAL.value, ModalityId.NAS100_SMC_CONTINUATION.value)):
                 modality_live.update(
                     self._run_smc_for_symbol(
