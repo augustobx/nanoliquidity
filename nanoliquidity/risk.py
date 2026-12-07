@@ -596,7 +596,7 @@ def evaluate_smc_trade_plan(
     if (is_buy and entry_price >= quote.ask - 1e-12) or ((not is_buy) and entry_price <= quote.bid + 1e-12):
         return reject(
             f"Precio limit ({entry_price}) ya cruzado respecto a cotización actual ({quote.bid}/{quote.ask})",
-            RejectionCode.EXECUTION_ERROR,
+            RejectionCode.LIMIT_PRICE_ALREADY_CROSSED,
         )
 
     sl_dist = abs(entry_price - sl_price)
@@ -625,6 +625,8 @@ def evaluate_smc_trade_plan(
     tp_price = round(snap_price(tp_raw, tick, up=not is_buy), spec.digits)
     if (is_buy and tp_price <= entry_price + min_stop_dist) or ((not is_buy) and tp_price >= entry_price - min_stop_dist):
         return reject("Objetivo estructural demasiado cercano a la entrada limit", RejectionCode.INSUFFICIENT_TARGET_SPACE, target, tp_price)
+    if (is_buy and quote.bid >= tp_price - 1e-12) or (not is_buy and quote.ask <= tp_price + 1e-12):
+        return reject("El TP estructural ya fue alcanzado antes de emitir la orden limit", RejectionCode.TARGET_LIQUIDITY_CONSUMED, target, tp_price)
 
     unit_loss = gw.calc_profit(calc_order_type, spec.broker_symbol, 1.0, entry_price, sl_price)
     unit_gain = gw.calc_profit(calc_order_type, spec.broker_symbol, 1.0, entry_price, tp_price)
