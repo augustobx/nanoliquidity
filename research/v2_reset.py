@@ -4,13 +4,13 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from datetime import date
 import numpy as np
 import pandas as pd
 
 COLS = ["open_time", "close_time", "open", "high", "low", "close"]
 PRICE = ["open", "high", "low", "close"]
 NY = "America/New_York"
+START = "2024-02-15"
 CUTOFF = "2026-12-08"
 
 
@@ -70,7 +70,7 @@ def scan_sessions(m1, cutoff=CUTOFF):
     ts = pd.to_datetime(x.open_time, unit="s", utc=True).dt.tz_convert(NY)
     x["day"] = ts.dt.strftime("%Y-%m-%d")
     x["minute"] = ts.dt.hour * 60 + ts.dt.minute
-    x = x.loc[(ts.dt.weekday < 5) & (x.day < cutoff) &
+    x = x.loc[(ts.dt.weekday < 5) & (x.day >= START) & (x.day < cutoff) &
               (x.minute >= 570) & (x.minute < 960)]
     rows, rejected = [], []
     for day, d in x.groupby("day", sort=True):
@@ -92,10 +92,16 @@ def scan_sessions(m1, cutoff=CUTOFF):
 
 
 def summarize(rows):
-    v = rows.loc[rows.direction != 0, "signed_gross_bps"].to_numpy(dtype=float)
+    traded = rows.loc[rows.direction != 0]
+    v = traded["signed_gross_bps"].to_numpy(dtype=float)
+    bench = traded["late_return_bps"].to_numpy(dtype=float)
     return {"sessions": int(len(rows)), "nonzero_signals": int(len(v)),
             "gross_mean_bps": float(v.mean()) if len(v) else None,
             "gross_positive_fraction": float((v > 0).mean()) if len(v) else None,
+            "always_long_same_days_mean_bps": float(bench.mean()) if len(bench) else None,
+            "mean_increment_vs_always_long_bps": float((v-bench).mean()) if len(v) else None,
+            "profit_factor_sensitivity": {str(c): (float((v-c)[v-c>0].sum() / -(v-c)[v-c<0].sum())
+                                            if (v-c<0).any() else None) for c in (0, 1, 2, 5, 10)},
             "gross_break_even_roundtrip_cost_bps": float(v.mean()) if len(v) else None,
             "net_mean_sensitivity_bps": {str(c): float(v.mean()-c) if len(v) else None
                                          for c in (1, 2, 5, 10)},
@@ -115,7 +121,7 @@ def run(history: Path, output: Path):
     report = {
         "research_id": "GLD_R5_R13_CFD_TRANSFER_V1", "source": "10.1016/j.resourpol.2020.101830",
         "scope": "XAUUSD Pepperstone M1 bid OHLC; fixed NY times; no trading",
-        "cutoff_exclusive_ny": CUTOFF,
+        "start_inclusive_ny": START, "cutoff_exclusive_ny": CUTOFF,
         "data": {"M1": q1, "M5": q5, "cross_timeframe": compare_m5(m1, m5),
                  "partial_observed_sessions": rejected, "absent_weekdays_unclassified": absent},
         "partitions": {k: summarize(rows.loc[mask]) for k, mask in partitions.items()},
